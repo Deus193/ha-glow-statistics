@@ -79,8 +79,12 @@ class ConsumptionCoordinator(DataUpdateCoordinator[DailyReading]):
             cached = await self.hass.async_add_executor_job(self.cache.read, rid, start, end)
             self._slots = cached | self._slots
             if start < end:
-                fresh = await self.client.get_readings(rid, start, end)
-                self._slots.update(fresh)
+                async def persist(slots):
+                    await self.hass.async_add_executor_job(self.cache.save, rid, slots)
+
+                await self.client.get_readings(rid, start, end, persist=persist)
+                # The persisted cache is authoritative, including accepted corrections.
+                self._slots = await self.hass.async_add_executor_job(self.cache.read, rid, start, end)
             return daily_summary(day, start, end, self._slots)
         except GlowAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err

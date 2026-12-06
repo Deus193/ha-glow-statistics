@@ -19,7 +19,23 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: GlowCon
     coordinator = entry.runtime_data
     data = coordinator.data
     stored = await coordinator.async_stored()
+    jobs = {}
+    publications = {}
+    for stream in coordinator.streams:
+        rid = stream.resource.resource_id
+        job = await hass.async_add_executor_job(coordinator._readings_cache.backfill_job, rid)
+        if job:
+            jobs[stream.key] = {
+                "start": job.start.isoformat(), "end": job.end.isoformat(),
+                "cursor": job.cursor.isoformat(), "scanned": job.scanned,
+                "scanned_seconds": job.scanned_seconds,
+            }
+        publications[stream.key] = bool(await hass.async_add_executor_job(
+            coordinator._readings_cache.publication, rid
+        ))
     return {
+        "backfill_jobs": jobs,
+        "publication_pending": publications,
         "entry": async_redact_data(
             {"title": entry.title, "unique_id": entry.unique_id, "data": dict(entry.data)}, TO_REDACT
         ),

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import json
 import math
 from pathlib import Path
 import sqlite3
@@ -28,6 +29,20 @@ class PendingWindow:
     due: datetime
 
 
+@dataclass(frozen=True, slots=True)
+class BackfillJob:
+    start: datetime
+    end: datetime
+    cursor: datetime
+    empty: int = 0
+    seen: bool = False
+    scanned: bool = False
+
+    @property
+    def scanned_seconds(self) -> int:
+        return int((self.end - self.cursor).total_seconds())
+
+
 class ReadingCache:
     """One SQLite file per config entry; every operation owns its connection."""
 
@@ -43,7 +58,104 @@ class ReadingCache:
             "end INTEGER NOT NULL, attempts INTEGER NOT NULL, due INTEGER NOT NULL, "
             "PRIMARY KEY(resource,start,end))"
         )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS backfill (resource TEXT PRIMARY KEY, "
+            "start INTEGER NOT NULL, end INTEGER NOT NULL, cursor INTEGER NOT NULL, "
+            "empty INTEGER NOT NULL, seen INTEGER NOT NULL, scanned INTEGER NOT NULL)"
+        )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS publication (resource TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+        )
         return db
+
+    def backfill_job(self, resource: str) -> BackfillJob | None:
+        db = self._connect()
+        try:
+            row = db.execute(
+                "SELECT start,end,cursor,empty,seen,scanned FROM backfill WHERE resource=?",
+                (resource,),
+            ).fetchone()
+            if row is None:
+                return None
+            a, b, cursor, empty, seen, scanned = row
+            return BackfillJob(datetime.fromtimestamp(a, UTC), datetime.fromtimestamp(b, UTC),
+                               datetime.fromtimestamp(cursor, UTC), empty, bool(seen), bool(scanned))
+        finally:
+            db.close()
+
+    def start_backfill(self, resource: str, start: datetime, end: datetime) -> BackfillJob:
+        if start >= end:
+            raise ValueError("Backfill range must be nonempty")
+        db = self._connect()
+        try:
+            with db:
+                db.execute("INSERT OR IGNORE INTO backfill VALUES (?,?,?,?,?,?,?)",
+                           (resource, _epoch(start), _epoch(end), _epoch(end), 0, 0, 0))
+        finally:
+            db.close()
+        job = self.backfill_job(resource)
+        assert job is not None
+        return job
+
+    def advance_backfill(self, resource: str, previous: datetime, cursor: datetime,
+                         empty: int, seen: bool, scanned: bool) -> None:
+        """Checkpoint only after the associated readings have been committed."""
+        db = self._connect()
+        try:
+            with db:
+                changed = db.execute(
+                    "UPDATE backfill SET cursor=?,empty=?,seen=?,scanned=? "
+                    "WHERE resource=? AND cursor=? AND scanned=0 AND start<=? AND cursor>?",
+                    (_epoch(cursor), empty, int(seen), int(scanned), resource,
+                     _epoch(previous), _epoch(cursor), _epoch(cursor)),
+                ).rowcount
+                if changed != 1:
+                    raise RuntimeError("Backfill checkpoint conflict")
+        finally:
+            db.close()
+
+    def finish_backfill(self, resource: str) -> None:
+        db = self._connect()
+        try:
+            with db:
+                db.execute("DELETE FROM backfill WHERE resource=? AND scanned=1", (resource,))
+        finally:
+            db.close()
+
+    def stage_publication(self, resource: str, payload: dict) -> None:
+        """Durably save exact recorder rows before submission; never overwrite unacknowledged work."""
+        db = self._connect()
+        try:
+            with db:
+                db.execute("INSERT INTO publication VALUES (?,?)",
+                           (resource, json.dumps(payload, allow_nan=False, separators=(",", ":"))))
+        finally:
+            db.close()
+
+    def publication(self, resource: str) -> dict | None:
+        db = self._connect()
+        try:
+            row = db.execute("SELECT payload FROM publication WHERE resource=?", (resource,)).fetchone()
+            return json.loads(row[0]) if row else None
+        finally:
+            db.close()
+
+    def acknowledge_publication(self, resource: str, payload: dict) -> None:
+        """Atomically clear a verified journal and its fully covered pending windows."""
+        db = self._connect()
+        try:
+            with db:
+                row = db.execute("SELECT payload FROM publication WHERE resource=?", (resource,)).fetchone()
+                if row is None or json.loads(row[0]) != payload:
+                    raise RuntimeError("Publication journal changed")
+                for a, b in payload.get("resolved", []):
+                    db.execute("DELETE FROM pending WHERE resource=? AND start>=? AND end<=?",
+                               (resource, a, b))
+                if payload.get("backfill"):
+                    db.execute("DELETE FROM backfill WHERE resource=? AND scanned=1", (resource,))
+                db.execute("DELETE FROM publication WHERE resource=?", (resource,))
+        finally:
+            db.close()
 
     def defer(self, resource: str, start: datetime, end: datetime, now: datetime) -> None:
         """Remember a failed range durably, with capped exponential backoff."""
@@ -128,6 +240,13 @@ class ReadingCache:
             return n == (b-a)//1800
         finally:
             db.close()
+
+
+def publication_matches(expected: list[list], observed: dict[int, float], digits: int) -> bool:
+    """Compare every expected timestamp and rounded sum, not merely the final row."""
+    tolerance = 0.5 * 10 ** -digits + 1e-10
+    return all(ts in observed and math.isfinite(observed[ts]) and abs(observed[ts] - value) <= tolerance
+               for ts, value in expected)
 
 
 def complete_hours(slots: dict[datetime, float]) -> dict[datetime, float]:

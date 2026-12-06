@@ -37,6 +37,7 @@ from .statistics import (
     EPOCH,
     HOUR,
     async_last_stat,
+    async_stored_rows,
     async_window,
     build_rows,
     cost_metadata,
@@ -45,7 +46,7 @@ from .statistics import (
     hourly_costs,
 )
 from .tariffs import Prices, TariffResolver, fingerprint, overrides_for, record_api_tariff
-from .reliability import ReadingCache, complete_hours
+from .reliability import ReadingCache, complete_hours, publication_matches
 from .live import ConsumptionCoordinator, TariffCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -100,6 +101,7 @@ class StreamData:
     rows_written: int = 0
     window_start: datetime | None = None
     pending_windows: int = 0
+    publication_pending: bool = False
 
 
 @dataclass(slots=True)
@@ -291,33 +293,67 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         return recovered, finished
 
     async def _async_fetch_backfill(self, stream: Stream, now: datetime) -> dict[datetime, float]:
-        """Walk back in 10-day windows until data runs out or the backfill limit is reached."""
-        slots: dict[datetime, float] = {}
-        limit = floor_hour(now - self.backfill)
-        end, empty, seen = now, 0, False
-        # Stable UTC midnight boundaries allow complete historical ranges to be reused.
-        while end > limit:
-            midnight = end.replace(hour=0, minute=0, second=0, microsecond=0)
-            start = max(midnight if end > midnight else end - MAX_PT30M_SPAN, limit)
-            chunk = await self._cached_readings(stream, start, end, resume=True)
-            if chunk:
-                slots.update(chunk)
-                seen, empty = True, 0
-            else:
-                empty += 1
-            if empty >= (BACKFILL_EMPTY_WINDOWS if seen else 2 * BACKFILL_EMPTY_WINDOWS):
-                break
-            end = start
-            if self.request_pause:
-                await asyncio.sleep(self.request_pause)
-        _LOGGER.info(
-            "Backfilled %s readings for %s (%s to %s)",
-            len(slots),
-            stream.energy_id,
-            min(slots) if slots else None,
-            max(slots) if slots else None,
+        """Resume a fixed historical scan from its last committed checkpoint."""
+        cache = self._readings_cache
+        rid = stream.resource.resource_id
+        job = await self.hass.async_add_executor_job(
+            cache.start_backfill, rid, floor_hour(now - self.backfill), now
         )
-        return slots
+        end, empty, seen = job.cursor, job.empty, job.seen
+        if not job.scanned:
+            while end > job.start:
+                midnight = end.replace(hour=0, minute=0, second=0, microsecond=0)
+                start = max(midnight if end > midnight else end - MAX_PT30M_SPAN, job.start)
+                chunk = await self._cached_readings(stream, start, end, resume=True)
+                if chunk:
+                    seen, empty = True, 0
+                else:
+                    empty += 1
+                scanned = start <= job.start or empty >= (
+                    BACKFILL_EMPTY_WINDOWS if seen else 2 * BACKFILL_EMPTY_WINDOWS
+                )
+                await self.hass.async_add_executor_job(
+                    cache.advance_backfill, rid, end, start, empty, seen, scanned
+                )
+                end = start
+                if scanned:
+                    break
+                if self.request_pause:
+                    await asyncio.sleep(self.request_pause)
+        # Reconstruct the entire scanned interval, including data downloaded before restart.
+        return await self.hass.async_add_executor_job(cache.read, rid, end, job.end)
+
+    def _submit_publication(self, stream, payload):
+        """Replay exact rows with the same external statistic IDs."""
+        name = f"Glow {stream.fuel.name}{stream.label}"
+        rows = [{"start": datetime.fromtimestamp(ts, UTC), "sum": total} for ts, total in payload["energy"]]
+        async_add_external_statistics(self.hass, energy_metadata(stream.energy_id, name), rows)
+        if payload.get("cost") and stream.cost_id:
+            cost_rows = [{"start": datetime.fromtimestamp(ts, UTC), "sum": total}
+                         for ts, total in payload["cost"]]
+            async_add_external_statistics(
+                self.hass, cost_metadata(stream.cost_id, f"Glow {stream.fuel.tariff_fuel} cost{stream.label}"),
+                cost_rows,
+            )
+
+    async def _confirm_publication(self, stream, payload):
+        """Read back expected sums; never acknowledge on submission alone."""
+        for statistic_id, rows, digits in (
+            (stream.energy_id, payload["energy"], 3),
+            (stream.cost_id, payload.get("cost", []), 6),
+        ):
+            if not rows:
+                continue
+            existing = await async_stored_rows(
+                self.hass, statistic_id, datetime.fromtimestamp(rows[0][0], UTC)
+            )
+            observed = {int(when.timestamp()): total for when, total in existing}
+            if not publication_matches(rows, observed, digits):
+                return False
+        await self.hass.async_add_executor_job(
+            self._readings_cache.acknowledge_publication, stream.resource.resource_id, payload
+        )
+        return True
 
     async def _async_sync_stream(
         self, stream: Stream, stored: dict[str, Any], force_start: datetime | None, force_end: datetime | None
@@ -329,6 +365,18 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         last = await async_last_stat(hass, stream.energy_id)
         rid = stream.resource.resource_id
         cache = self._readings_cache
+        previous = await hass.async_add_executor_job(cache.publication, rid)
+        if previous is not None:
+            if not await self._confirm_publication(stream, previous):
+                self._submit_publication(stream, previous)
+                result.publication_pending = True
+                result.pending_windows = await hass.async_add_executor_job(cache.pending_count, rid)
+                if force_start is not None:
+                    raise GlowConnectionError("Previous statistics publication is awaiting recorder verification; retry reimport")
+                return result
+            last = await async_last_stat(hass, stream.energy_id)
+        job = await hass.async_add_executor_job(cache.backfill_job, rid)
+        initial_backfill = force_start is None and (last is None or job is not None)
         recovered, finished = ({}, []) if force_start is not None else await self._recover_pending(stream, now)
         fetched = []
 
@@ -339,7 +387,7 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             fetch_end = min(now, force_end) if force_end is not None else now
             slots = await self._cached_readings(stream, fetch_start, fetch_end)
             fetched.append((fetch_start, fetch_end))
-        elif last is None:
+        elif initial_backfill:
             slots = await self._async_fetch_backfill(stream, now)
             fetch_start = floor_hour(min(slots)) if slots else None
         else:
@@ -363,6 +411,9 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             result.last_reading = max(slots) + timedelta(minutes=30)
         if fetch_start is None:
             _LOGGER.warning("Glow returned no readings for %s yet", stream.energy_id)
+            if initial_backfill:
+                # An empty scan has no publication to acknowledge; allow another discovery attempt.
+                await hass.async_add_executor_job(cache.finish_backfill, rid)
             result.pending_windows = await hass.async_add_executor_job(cache.pending_count, rid)
             return result
 
@@ -395,44 +446,49 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             return result
         end = max(hours)
         rows = build_rows(changes, write_start, end, base, 3)
-        name = f"Glow {stream.fuel.name}{stream.label}"
-        async_add_external_statistics(hass, energy_metadata(stream.energy_id, name), rows)
         result.rows_written = len(rows)
         result.window_start = write_start
         result.first_hour = min(first_stored, write_start) if first_stored else write_start
 
-        # Recorder jobs are queued at this point. Keep unresolved ranges on disk
-        # until their data has been submitted, never merely after an HTTP response.
+        # Resolve only fully populated windows, and only after recorder readback.
+        resolved = []
         for a, b in finished + fetched:
-            await hass.async_add_executor_job(cache.resolve, rid, a, b)
+            if await hass.async_add_executor_job(cache.complete, rid, a, b):
+                resolved.append([int(a.timestamp()), int(b.timestamp())])
         result.pending_windows = await hass.async_add_executor_job(cache.pending_count, rid)
 
         today = dt_util.now(TARIFF_TZ).date()
         today_start = datetime.combine(today, datetime.min.time(), TARIFF_TZ).astimezone(UTC)
         result.today_kwh = round(sum(v for h, v in changes.items() if h >= today_start), 3)
 
-        # 4. Cost: hourly kWh x unit rate, plus each UK day's standing charge in its first
-        #    hour. Rows cover the same hours as the kWh statistic.
+        # Prepare both statistics before submission; the journal covers both.
+        cost_rows = []
         if stream.cost_id and resolver is not None:
             result.prices = resolver.for_day(today)
-            if not resolver.has_any:
-                _LOGGER.warning(
-                    "No tariff for %s: Glow returned none and no override is set; skipping cost",
-                    stream.energy_id,
-                )
-                return result
-            costs = hourly_costs(changes, write_start, end, resolver)
-            if rebuild_cost:
-                cost_base = 0.0
+            if resolver.has_any:
+                costs = hourly_costs(changes, write_start, end, resolver)
+                if rebuild_cost:
+                    cost_base = 0.0
+                else:
+                    cost_base, _, _ = await async_window(hass, stream.cost_id, write_start)
+                cost_rows = build_rows(costs, write_start, end, cost_base, 6)
+                result.today_cost = round(sum(v for h, v in costs.items() if h >= today_start), 6)
             else:
-                cost_base, _, _ = await async_window(hass, stream.cost_id, write_start)
-            cost_rows = build_rows(costs, write_start, end, cost_base, 6)
-            async_add_external_statistics(
-                hass,
-                cost_metadata(stream.cost_id, f"Glow {stream.fuel.tariff_fuel} cost{stream.label}"),
-                cost_rows,
-            )
-            result.today_cost = round(sum(v for h, v in costs.items() if h >= today_start), 6)
+                _LOGGER.warning("No tariff for %s; skipping cost", stream.energy_id)
+
+        def serialise(stat_rows):
+            return [[int(row["start"].timestamp()), row["sum"]] for row in stat_rows]
+
+        payload = {
+            "energy": serialise(rows),
+            "cost": serialise(cost_rows),
+            "resolved": resolved,
+            "backfill": initial_backfill,
+        }
+        await hass.async_add_executor_job(cache.stage_publication, rid, payload)
+        self._submit_publication(stream, payload)
+        result.publication_pending = True
+        if cost_rows:
             stored["override_fingerprint"][stream.cost_id] = self._fingerprint(stream)
         return result
 

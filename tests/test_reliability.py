@@ -6,7 +6,7 @@ import unittest
 
 # Load the standalone helper without importing Home Assistant integration setup.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "custom_components" / "glow_statistics"))
-from reliability import ReadingCache, complete_hours, adaptive_fetch
+from reliability import ReadingCache, complete_hours, adaptive_fetch, publication_matches
 
 UTC=timezone.utc
 START=datetime(2026,12,1,tzinfo=UTC)
@@ -78,9 +78,6 @@ class AdaptiveTests(unittest.IsolatedAsyncioTestCase):
             await adaptive_fetch(START,START+DAY,fetch,persist,lambda e:isinstance(e,ServerError),pause=0)
         self.assertEqual(len(calls),1)
 
-if __name__=='__main__': unittest.main()
-
-
 class PendingWindowTests(unittest.TestCase):
     def test_deferred_window_survives_restart_and_is_meter_specific(self):
         with tempfile.TemporaryDirectory() as d:
@@ -108,3 +105,55 @@ class PendingWindowTests(unittest.TestCase):
             cache.resolve("gas", START, START + DAY)
             self.assertEqual(cache.pending_count("gas"), 1)
             self.assertEqual(cache.due("gas", START + DAY)[0].start, START + DAY)
+
+
+class DurableJobTests(unittest.TestCase):
+    def test_checkpoint_reopens_and_keeps_original_bounds(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cache.sqlite3"
+            cache = ReadingCache(path)
+            job = cache.start_backfill("gas", START, START + 3 * DAY)
+            cache.save("gas", {START + 2 * DAY: 1.0})
+            cache.advance_backfill("gas", job.cursor, START + 2 * DAY, 0, True, False)
+            cache = ReadingCache(path)
+            resumed = cache.start_backfill("gas", START + DAY, START + 4 * DAY)
+            self.assertEqual(resumed.start, START)
+            self.assertEqual(resumed.end, START + 3 * DAY)
+            self.assertEqual(resumed.cursor, START + 2 * DAY)
+            self.assertTrue(resumed.seen)
+            self.assertIsNone(cache.backfill_job("electricity"))
+            with self.assertRaises(RuntimeError):
+                cache.advance_backfill("gas", job.cursor, START + DAY, 0, True, False)
+
+    def test_journal_survives_restart_and_acknowledges_atomically(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cache.sqlite3"
+            cache = ReadingCache(path)
+            cache.start_backfill("gas", START, START + DAY)
+            cache.advance_backfill("gas", START + DAY, START, 0, True, True)
+            cache.defer("gas", START, START + DAY, START)
+            cache.defer("gas", START + DAY, START + 2 * DAY, START)
+            a, b = int(START.timestamp()), int((START + DAY).timestamp())
+            payload = {"energy": [[a, 2.5]], "cost": [[a, 0.5]], "resolved": [[a, b]], "backfill": True}
+            cache.stage_publication("gas", payload)
+            cache = ReadingCache(path)
+            self.assertEqual(cache.publication("gas"), payload)
+            self.assertEqual(cache.pending_count("gas"), 2)
+            self.assertIsNotNone(cache.backfill_job("gas"))
+            with self.assertRaises(RuntimeError):
+                cache.acknowledge_publication("gas", {**payload, "cost": []})
+            cache.acknowledge_publication("gas", payload)
+            self.assertIsNone(cache.publication("gas"))
+            self.assertIsNone(cache.backfill_job("gas"))
+            self.assertEqual(cache.pending_count("gas"), 1)
+
+    def test_readback_checks_every_expected_row(self):
+        expected = [[1, 0.25], [2, 1.0], [3, 2.0]]
+        self.assertTrue(publication_matches(expected, {1: 0.25, 2: 1.00001, 3: 2.0}, 3))
+        self.assertFalse(publication_matches(expected, {1: 0.25, 3: 2.0}, 3))
+        self.assertFalse(publication_matches(expected, {1: 0.25, 2: 1.1, 3: 2.0}, 3))
+        self.assertFalse(publication_matches(expected, {1: 0.25, 2: float("nan"), 3: 2.0}, 3))
+
+
+if __name__ == "__main__":
+    unittest.main()
