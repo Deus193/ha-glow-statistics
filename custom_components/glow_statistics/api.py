@@ -26,6 +26,7 @@ from typing import Any
 import aiohttp
 
 from .const import API_BASE, APPLICATION_ID, MAX_PT30M_SPAN
+from .reliability import adaptive_fetch
 
 _LOGGER = logging.getLogger(__name__)
 TIMEOUT = aiohttp.ClientTimeout(total=60)
@@ -41,6 +42,10 @@ class GlowAuthError(GlowError):
 
 class GlowConnectionError(GlowError):
     """The API could not be reached or returned an unexpected response."""
+
+
+class GlowServerError(GlowConnectionError):
+    """HTTP 5xx from the readings service."""
 
 
 class GlowRateLimitError(GlowConnectionError):
@@ -172,7 +177,7 @@ class GlowClient:
                     if resp.status == 429:
                         error: GlowConnectionError = GlowRateLimitError(f"Rate limited on {path}")
                     elif resp.status >= 500:
-                        error = GlowConnectionError(f"HTTP {resp.status} on {path}")
+                        error = GlowServerError(f"HTTP {resp.status} on {path}")
                     elif resp.status != 200:
                         raise GlowConnectionError(f"HTTP {resp.status} on {path}")
                     else:
@@ -182,6 +187,13 @@ class GlowClient:
                     f"Cannot reach the Glowmarkt API ({type(err).__name__}: {err}) on {path}"
                 )
                 error.__cause__ = err
+            # Avoid spending all four attempts on a large failing readings query.
+            # Preserve the original retry policy for other endpoints and rate limits.
+            if isinstance(error, GlowServerError) and path.endswith("/readings") and params:
+                start = datetime.fromisoformat(params["from"])
+                end = datetime.fromisoformat(params["to"])
+                if end - start >= timedelta(days=1) and attempt >= 2:
+                    raise error
             if attempt > len(self.retry_delays):
                 raise error
             delay = self.retry_delays[attempt - 1]
@@ -236,7 +248,7 @@ class GlowClient:
             return None
 
     async def get_readings(
-        self, resource_id: str, start: datetime, end: datetime, pause: float = 0
+        self, resource_id: str, start: datetime, end: datetime, pause: float = 0, persist=None, cached=None
     ) -> dict[datetime, float]:
         """Half-hourly readings between start and end, keyed by UTC slot start.
 
@@ -251,7 +263,22 @@ class GlowClient:
             if not first and pause:
                 await asyncio.sleep(pause)
             first = False
-            out.update(await self._readings_chunk(resource_id, chunk_start, chunk_end - timedelta(seconds=1)))
+            async def fetch(a, b):
+                if cached is not None:
+                    existing = await cached(a, b)
+                    if existing is not None:
+                        return existing
+                _LOGGER.debug("Reading window %s to %s, PT30M", a, b)
+                return await self._readings_chunk(resource_id, a, b - timedelta(seconds=1))
+
+            async def save(readings):
+                if persist is not None:
+                    await persist(readings)
+
+            out.update(await adaptive_fetch(
+                chunk_start, chunk_end, fetch, save,
+                lambda exc: isinstance(exc, GlowServerError), pause=max(pause, 1.0),
+            ))
             chunk_start = chunk_end
         return out
 

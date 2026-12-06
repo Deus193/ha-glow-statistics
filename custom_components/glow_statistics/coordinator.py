@@ -43,9 +43,9 @@ from .statistics import (
     energy_metadata,
     floor_hour,
     hourly_costs,
-    hourly_from_slots,
 )
 from .tariffs import Prices, TariffResolver, fingerprint, overrides_for, record_api_tariff
+from .reliability import ReadingCache, complete_hours
 
 _LOGGER = logging.getLogger(__name__)
 STORE_VERSION = 1
@@ -146,6 +146,7 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         self._stored: dict[str, Any] | None = None
         self._sync_lock = asyncio.Lock()
         self.request_pause = REQUEST_PAUSE
+        self._readings_cache = ReadingCache(hass.config.path(".storage", f"{DOMAIN}.{entry.entry_id}.sqlite3"))
 
     # ---------------------------------------------------------------- helpers
 
@@ -232,14 +233,35 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         result.api_tariff = api_tariff
         return result
 
+    async def _cached_readings(self, stream, start, end, *, resume=False):
+        resource_id = stream.resource.resource_id
+        cache = self._readings_cache
+        async def persist(slots):
+            await self.hass.async_add_executor_job(cache.save, resource_id, slots)
+
+        complete = resume and await self.hass.async_add_executor_job(cache.complete, resource_id, start, end)
+        async def cached(a, b):
+            if await self.hass.async_add_executor_job(cache.complete, resource_id, a, b):
+                return await self.hass.async_add_executor_job(cache.read, resource_id, a, b)
+            return None
+
+        if not complete:
+            await self.client.get_readings(
+                resource_id, start, end, pause=self.request_pause, persist=persist,
+                cached=cached if resume else None,
+            )
+        return await self.hass.async_add_executor_job(cache.read, resource_id, start, end)
+
     async def _async_fetch_backfill(self, stream: Stream, now: datetime) -> dict[datetime, float]:
         """Walk back in 10-day windows until data runs out or the backfill limit is reached."""
         slots: dict[datetime, float] = {}
         limit = now - self.backfill
         end, empty, seen = now, 0, False
+        # Stable UTC midnight boundaries allow complete historical ranges to be reused.
         while end > limit:
-            start = max(end - MAX_PT30M_SPAN, limit)
-            chunk = await self.client.get_readings(stream.resource.resource_id, start, end)
+            midnight = end.replace(hour=0, minute=0, second=0, microsecond=0)
+            start = max(midnight if end > midnight else end - MAX_PT30M_SPAN, limit)
+            chunk = await self._cached_readings(stream, start, end, resume=True)
             if chunk:
                 slots.update(chunk)
                 seen, empty = True, 0
@@ -271,18 +293,15 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         #    (extended back to the last stored hour if Home Assistant was off for longer).
         if force_start is not None:
             fetch_start = floor_hour(force_start)
-            slots = await self.client.get_readings(
-                stream.resource.resource_id, fetch_start, now, pause=self.request_pause
-            )
+            slots = await self._cached_readings(stream, fetch_start, now)
         elif last is None:
             slots = await self._async_fetch_backfill(stream, now)
             fetch_start = floor_hour(min(slots)) if slots else None
         else:
             fetch_start = floor_hour(min(now - self.lookback, last[0]))
-            slots = await self.client.get_readings(
-                stream.resource.resource_id, fetch_start, now, pause=self.request_pause
-            )
-        api_hours = hourly_from_slots(slots)
+            slots = await self._cached_readings(stream, fetch_start, now)
+        # Only complete pairs may replace previously recorded hourly totals.
+        api_hours = complete_hours(slots)
         if slots:
             result.last_reading = max(slots) + timedelta(minutes=30)
         if fetch_start is None:
