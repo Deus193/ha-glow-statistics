@@ -100,15 +100,17 @@ def hourly_costs(
 
 
 def build_rows(
-    changes: Mapping[datetime, float], start: datetime, end: datetime, base: float, digits: int
+    changes: Mapping[datetime, float], start: datetime, end: datetime, base: float, digits: int,
+    *, sparse: bool = False,
 ) -> list[StatisticData]:
-    """One row per hour from start to end with a running total that never decreases."""
+    """Cumulative rows; sparse mode omits unknown hours but preserves explicit zeroes."""
     rows: list[StatisticData] = []
     total = base
     hour = start
     while hour <= end:
-        total += max(changes.get(hour, 0.0), 0.0)
-        rows.append(StatisticData(start=hour, sum=round(total, digits)))
+        if not sparse or hour in changes:
+            total += max(changes.get(hour, 0.0), 0.0)
+            rows.append(StatisticData(start=hour, sum=round(total, digits)))
         hour += HOUR
     return rows
 

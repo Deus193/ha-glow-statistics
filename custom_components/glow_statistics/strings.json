@@ -114,7 +114,7 @@
   "services": {
     "reimport": {
       "name": "Re-import",
-      "description": "Fetch readings in a UK date range and correct the Energy dashboard statistics. Omit end date to fetch up to now.",
+      "description": "Queue a durable re-import of the requested UK date range. One bounded window per meter is processed per refresh, with remaining windows resumed automatically.",
       "fields": {
         "start_date": {
           "name": "Start date",

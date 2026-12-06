@@ -23,6 +23,7 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: GlowCon
     jobs = {}
     publications = {}
     gap_scans = {}
+    coverage = {}
     for stream in coordinator.streams:
         rid = stream.resource.resource_id
         job = await hass.async_add_executor_job(coordinator._readings_cache.backfill_job, rid)
@@ -38,9 +39,11 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: GlowCon
         gap_scans[stream.key] = await hass.async_add_executor_job(
             gap_status, coordinator._readings_cache.path, rid
         )
+        coverage[stream.key] = await hass.async_add_executor_job(coordinator._coverage.status, rid)
     return {
         "backfill_jobs": jobs,
         "gap_scans": gap_scans,
+        "historical_coverage": coverage,
         "publication_pending": publications,
         "entry": async_redact_data(
             {"title": entry.title, "unique_id": entry.unique_id, "data": dict(entry.data)}, TO_REDACT

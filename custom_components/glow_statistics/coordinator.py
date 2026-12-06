@@ -47,7 +47,8 @@ from .statistics import (
 )
 from .tariffs import Prices, TariffResolver, fingerprint, overrides_for, record_api_tariff
 from .reliability import ReadingCache, complete_hours, publication_matches
-from .gaps import scan_gaps
+from .gaps import scan_gaps, gap_ranges
+from .historical_coverage import CoverageStore, Work
 from .live import ConsumptionCoordinator, TariffCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -152,6 +153,7 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         self._sync_lock = asyncio.Lock()
         self.request_pause = REQUEST_PAUSE
         self._readings_cache = ReadingCache(hass.config.path(".storage", f"{DOMAIN}.{entry.entry_id}.sqlite3"))
+        self._coverage = CoverageStore(self._readings_cache.path)
         self.consumption = {
             stream.key: ConsumptionCoordinator(hass, entry, client, stream, self._readings_cache)
             for stream in self.streams
@@ -206,6 +208,17 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
     async def async_sync(self, force_start: datetime | None = None, force_end: datetime | None = None) -> GlowData:
         """Fetch and write all streams; ``force_start`` re-imports from that time."""
         async with self._sync_lock:
+            if force_start is not None:
+                now = floor_hour(dt_util.utcnow())
+                end = min(now, force_end) if force_end is not None else now
+                start = floor_hour(force_start)
+                if start >= end:
+                    raise GlowConnectionError("No completed hours in requested range")
+                # Persist every meter's request before starting any network work.
+                await self.hass.async_add_executor_job(
+                    self._coverage.enqueue, [s.resource.resource_id for s in self.streams],
+                    int(start.timestamp()), int(end.timestamp()), int(now.timestamp()),
+                )
             stored = await self.async_stored()
             today = dt_util.now(TARIFF_TZ).date()
             data = GlowData(last_run=dt_util.utcnow())
@@ -385,44 +398,94 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
                 self._submit_publication(stream, previous)
                 result.publication_pending = True
                 result.pending_windows = await hass.async_add_executor_job(cache.pending_count, rid)
-                if force_start is not None:
-                    raise GlowConnectionError("Previous statistics publication is awaiting recorder verification; retry reimport")
+                # A manual job is already durable; it will run after the prior publication.
                 return result
             last = await async_last_stat(hass, stream.energy_id)
         job = await hass.async_add_executor_job(cache.backfill_job, rid)
-        initial_backfill = force_start is None and (last is None or job is not None)
+        stamp = int(now.timestamp())
+        work = await hass.async_add_executor_job(self._coverage.next_manual, rid, stamp)
+        initial_backfill = force_start is None and work is None and job is not None
+        if force_start is None and work is None and not initial_backfill:
+            work = await hass.async_add_executor_job(
+                self._coverage.next_sweep, rid, int(floor_hour(now - self.backfill).timestamp()),
+                stamp, stamp,
+            )
         if force_start is None and not initial_backfill:
-            await hass.async_add_executor_job(scan_gaps, cache.path, rid, int(now.timestamp()))
+            await hass.async_add_executor_job(scan_gaps, cache.path, rid, stamp)
         recovered, finished = ({}, []) if force_start is not None else await self._recover_pending(stream, now)
         fetched = []
+        slots = {}
+        fetch_start = None
+        work_payload = None
 
-        # 1. Fetch readings: everything on the first run, otherwise the look-back window
-        #    (extended back to the last stored hour if Home Assistant was off for longer).
-        if force_start is not None:
-            fetch_start = floor_hour(force_start)
-            fetch_end = min(now, force_end) if force_end is not None else now
-            slots = await self._cached_readings(stream, fetch_start, fetch_end)
-            fetched.append((fetch_start, fetch_end))
-        elif initial_backfill:
-            slots = await self._async_fetch_backfill(stream, now)
-            fetch_start = floor_hour(min(slots)) if slots else None
-        else:
-            fetch_start = floor_hour(min(now - self.lookback, last[0]))
+        # Explicit manual requests are persisted before network work. Process one
+        # bounded window per meter per pass. Normal refreshes also resume these jobs.
+        if work is not None:
+            a, b = datetime.fromtimestamp(work.start, UTC), datetime.fromtimestamp(work.end, UTC)
             try:
-                slots = await self._cached_readings(stream, fetch_start, now)
-                fetched.append((fetch_start, now))
+                work_slots = await self._cached_readings(stream, a, b)
             except GlowAuthError:
                 raise
-            except GlowError:
-                if not recovered:
+            except GlowError as err:
+                if isinstance(err, GlowRateLimitError) or work.kind == "manual":
+                    await hass.async_add_executor_job(self._coverage.postpone, rid, work, stamp)
+                else:
+                    # _cached_readings already durably deferred the failed interval.
+                    # Record a failed observation, not a successful empty response.
+                    await hass.async_add_executor_job(self._coverage.finish, rid, work, -1, stamp)
+                if force_start is not None or isinstance(err, GlowRateLimitError):
                     raise
-                slots = {}
-        # Keep newer values from the normal poll if the two ranges overlap.
+            else:
+                slots.update(work_slots)
+                fetched.append((a, b))
+                fetch_start = a
+                known_hours = complete_hours(work_slots)
+                if work.kind == "manual":
+                    # Explicitly requested missing hours remain recoverable even
+                    # outside the automatic scanner's observed meter boundaries.
+                    _, missing = gap_ranges(work.start, work.end,
+                                             {int(x.timestamp()) for x in work_slots}, [])
+                    for lo, hi in missing:
+                        await hass.async_add_executor_job(
+                            cache.defer, rid, datetime.fromtimestamp(lo, UTC),
+                            datetime.fromtimestamp(hi, UTC), now,
+                        )
+                if known_hours:
+                    work_payload = {"work": {"kind": work.kind, "start": work.start, "end": work.end},
+                                    "complete_hours": len(known_hours), "checked": stamp}
+                else:
+                    # No complete hour to publish. Coverage observation records
+                    # unknown/empty data without fabricating a zero reading.
+                    await hass.async_add_executor_job(self._coverage.finish, rid, work, 0, stamp)
+
+        if initial_backfill:
+            # Resume any legacy dev.4/dev.5 checkpoint without discarding cached data.
+            legacy = await self._async_fetch_backfill(stream, now)
+            slots.update(legacy)
+            if legacy:
+                fetch_start = min(fetch_start or now, floor_hour(min(legacy)))
+        elif force_start is None:
+            recent = floor_hour(min(now - self.lookback, last[0])) if last else floor_hour(now - self.lookback)
+            if not any(a <= recent and b >= now for a, b in fetched):
+                try:
+                    current = await self._cached_readings(stream, recent, now)
+                    slots.update(current)
+                    fetched.append((recent, now))
+                    fetch_start = min(fetch_start or now, recent)
+                except GlowAuthError:
+                    raise
+                except GlowError:
+                    if not slots and not recovered:
+                        raise
+
         slots = recovered | slots
         if recovered:
             fetch_start = min(floor_hour(min(recovered)), fetch_start or now)
         # Only complete pairs may replace previously recorded hourly totals.
         api_hours = complete_hours(slots)
+        if force_start is not None and not api_hours:
+            result.pending_windows = await hass.async_add_executor_job(cache.pending_count, rid)
+            return result
         if slots:
             result.last_reading = max(slots) + timedelta(minutes=30)
         if fetch_start is None:
@@ -461,7 +524,7 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         if not hours:
             return result
         end = max(hours)
-        rows = build_rows(changes, write_start, end, base, 3)
+        rows = build_rows(changes, write_start, end, base, 3, sparse=True)
         result.rows_written = len(rows)
         result.window_start = write_start
         result.first_hour = min(first_stored, write_start) if first_stored else write_start
@@ -507,6 +570,8 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             "resolved": resolved,
             "backfill": initial_backfill,
         }
+        if work_payload is not None:
+            payload["coverage"] = work_payload
         await hass.async_add_executor_job(cache.stage_publication, rid, payload)
         self._submit_publication(stream, payload)
         result.publication_pending = True

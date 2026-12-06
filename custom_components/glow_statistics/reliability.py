@@ -10,6 +10,11 @@ from pathlib import Path
 import sqlite3
 from typing import Awaitable, Callable
 
+if __package__:
+    from .historical_coverage import Work, finish_work
+else:  # Standalone regression test entry point.
+    from historical_coverage import Work, finish_work
+
 UTC = timezone.utc
 SLOT = timedelta(minutes=30)
 MIN_WINDOW = timedelta(days=1)
@@ -153,6 +158,9 @@ class ReadingCache:
                                (resource, a, b))
                 if payload.get("backfill"):
                     db.execute("DELETE FROM backfill WHERE resource=? AND scanned=1", (resource,))
+                if coverage := payload.get("coverage"):
+                    finish_work(db, resource, Work(**coverage["work"]),
+                                coverage["complete_hours"], coverage["checked"])
                 db.execute("DELETE FROM publication WHERE resource=?", (resource,))
         finally:
             db.close()
