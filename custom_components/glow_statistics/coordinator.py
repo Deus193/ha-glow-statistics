@@ -47,6 +47,7 @@ from .statistics import (
 )
 from .tariffs import Prices, TariffResolver, fingerprint, overrides_for, record_api_tariff
 from .reliability import ReadingCache, complete_hours, publication_matches
+from .gaps import scan_gaps
 from .live import ConsumptionCoordinator, TariffCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -279,8 +280,16 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         recovered = {}
         finished = []
         for window in await self.hass.async_add_executor_job(cache.due, rid, now, 2):
+            # Old pending windows may end on a half-hour boundary. Recover whole
+            # UTC hours so both samples can contribute to a verified publication.
+            start = floor_hour(window.start)
+            end = floor_hour(window.end)
+            if end < window.end:
+                end += HOUR
+            if end > floor_hour(now):
+                continue
             try:
-                slots = await self._cached_readings(stream, window.start, window.end, resume=True, track=False)
+                slots = await self._cached_readings(stream, start, end, resume=True, track=False)
             except GlowAuthError:
                 raise
             except GlowError as err:
@@ -289,7 +298,12 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
                     break
                 continue
             recovered.update(slots)
-            finished.append((window.start, window.end))
+            if await self.hass.async_add_executor_job(cache.complete, rid, start, end):
+                finished.append((start, end))
+            else:
+                # HTTP success with missing data is not recovery. Back off while
+                # retaining any returned samples for later reconciliation.
+                await self.hass.async_add_executor_job(cache.defer, rid, window.start, window.end, now)
         return recovered, finished
 
     async def _async_fetch_backfill(self, stream: Stream, now: datetime) -> dict[datetime, float]:
@@ -360,7 +374,7 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
     ) -> StreamData:
         hass = self.hass
         now = dt_util.utcnow()
-        now = now.replace(minute=(now.minute // 30) * 30, second=0, microsecond=0)
+        now = floor_hour(now)
         result = StreamData(energy_id=stream.energy_id, cost_id=stream.cost_id)
         last = await async_last_stat(hass, stream.energy_id)
         rid = stream.resource.resource_id
@@ -377,6 +391,8 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             last = await async_last_stat(hass, stream.energy_id)
         job = await hass.async_add_executor_job(cache.backfill_job, rid)
         initial_backfill = force_start is None and (last is None or job is not None)
+        if force_start is None and not initial_backfill:
+            await hass.async_add_executor_job(scan_gaps, cache.path, rid, int(now.timestamp()))
         recovered, finished = ({}, []) if force_start is not None else await self._recover_pending(stream, now)
         fetched = []
 
@@ -453,8 +469,14 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         # Resolve only fully populated windows, and only after recorder readback.
         resolved = []
         for a, b in finished + fetched:
-            if await hass.async_add_executor_job(cache.complete, rid, a, b):
-                resolved.append([int(a.timestamp()), int(b.timestamp())])
+            # Only acknowledge coverage actually represented by complete hours
+            # included in this exact publication, not unrelated cached samples.
+            if a < b and a == floor_hour(a) and b == floor_hour(b):
+                hour = a
+                while hour < b and hour in api_hours and write_start <= hour <= end:
+                    hour += HOUR
+                if hour == b:
+                    resolved.append([int(a.timestamp()), int(b.timestamp())])
         result.pending_windows = await hass.async_add_executor_job(cache.pending_count, rid)
 
         today = dt_util.now(TARIFF_TZ).date()

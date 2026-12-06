@@ -10,6 +10,7 @@ from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 
 from .coordinator import GlowConfigEntry
+from .gaps import gap_status
 
 TO_REDACT = {CONF_USERNAME, CONF_PASSWORD, "token", "resource_id", "ve_id", "ve_name", "unique_id", "title"}
 
@@ -21,6 +22,7 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: GlowCon
     stored = await coordinator.async_stored()
     jobs = {}
     publications = {}
+    gap_scans = {}
     for stream in coordinator.streams:
         rid = stream.resource.resource_id
         job = await hass.async_add_executor_job(coordinator._readings_cache.backfill_job, rid)
@@ -33,8 +35,12 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: GlowCon
         publications[stream.key] = bool(await hass.async_add_executor_job(
             coordinator._readings_cache.publication, rid
         ))
+        gap_scans[stream.key] = await hass.async_add_executor_job(
+            gap_status, coordinator._readings_cache.path, rid
+        )
     return {
         "backfill_jobs": jobs,
+        "gap_scans": gap_scans,
         "publication_pending": publications,
         "entry": async_redact_data(
             {"title": entry.title, "unique_id": entry.unique_id, "data": dict(entry.data)}, TO_REDACT
