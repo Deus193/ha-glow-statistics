@@ -114,11 +114,15 @@
   "services": {
     "reimport": {
       "name": "Re-import",
-      "description": "Fetch all readings from a date onwards again and rewrite the statistics from there (for example after a long outage or to extend the backfill).",
+      "description": "Fetch readings in a UK date range and correct the Energy dashboard statistics. Omit end date to fetch up to now.",
       "fields": {
         "start_date": {
           "name": "Start date",
           "description": "First UK day to re-import."
+        },
+        "end_date": {
+          "name": "End date (optional)",
+          "description": "Last UK day to fetch, inclusive. Omit to import up to now."
         }
       }
     }

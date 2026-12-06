@@ -36,6 +36,12 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: GlowCon
             for key, r in (data.streams.items() if data else [])
         },
         "history_failed_streams": sorted(data.failed) if data else [],
+        "pending_history_windows": {
+            stream.key: await hass.async_add_executor_job(
+                coordinator._readings_cache.pending_count, stream.resource.resource_id
+            )
+            for stream in coordinator.streams
+        },
         "live": {
             key: {
                 "success": live.last_update_success,

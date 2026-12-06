@@ -5,3 +5,8 @@ reimport:
       example: "2026-01-01"
       selector:
         date:
+    end_date:
+      required: false
+      example: "2026-01-07"
+      selector:
+        date:

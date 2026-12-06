@@ -16,7 +16,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
-from .api import GlowAuthError, GlowClient, GlowConnectionError, GlowError, GlowResource
+from .api import GlowAuthError, GlowClient, GlowConnectionError, GlowError, GlowRateLimitError, GlowResource
 from .const import (
     BACKFILL_EMPTY_WINDOWS,
     CONF_BACKFILL_DAYS,
@@ -99,6 +99,7 @@ class StreamData:
     api_tariff: tuple[float, float] | None = None
     rows_written: int = 0
     window_start: datetime | None = None
+    pending_windows: int = 0
 
 
 @dataclass(slots=True)
@@ -199,7 +200,7 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         except GlowError as err:
             raise UpdateFailed(f"Glowmarkt API error: {err}") from err
 
-    async def async_sync(self, force_start: datetime | None = None) -> GlowData:
+    async def async_sync(self, force_start: datetime | None = None, force_end: datetime | None = None) -> GlowData:
         """Fetch and write all streams; ``force_start`` re-imports from that time."""
         async with self._sync_lock:
             stored = await self.async_stored()
@@ -208,7 +209,7 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             for stream in self.streams:
                 try:
                     data.streams[stream.key] = await self._async_run_stream(
-                        stream, stored, today, force_start
+                        stream, stored, today, force_start, force_end
                     )
                 except GlowAuthError:
                     raise
@@ -228,7 +229,7 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             return data
 
     async def _async_run_stream(
-        self, stream: Stream, stored: dict[str, Any], today: date, force_start: datetime | None
+        self, stream: Stream, stored: dict[str, Any], today: date, force_start: datetime | None, force_end: datetime | None
     ) -> StreamData:
         api_tariff = None
         if stream.cost_id:
@@ -238,11 +239,11 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
                 history = stored["tariff_history"].setdefault(stream.cost_id, [])
                 record_api_tariff(history, today, tariff.standing_charge, tariff.unit_rate)
         await self.client.catchup(stream.resource.resource_id)
-        result = await self._async_sync_stream(stream, stored, force_start)
+        result = await self._async_sync_stream(stream, stored, force_start, force_end)
         result.api_tariff = api_tariff
         return result
 
-    async def _cached_readings(self, stream, start, end, *, resume=False):
+    async def _cached_readings(self, stream, start, end, *, resume=False, track=True):
         resource_id = stream.resource.resource_id
         cache = self._readings_cache
         async def persist(slots):
@@ -255,11 +256,39 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             return None
 
         if not complete:
-            await self.client.get_readings(
-                resource_id, start, end, pause=self.request_pause, persist=persist,
-                cached=cached if resume else None,
-            )
+            try:
+                await self.client.get_readings(
+                    resource_id, start, end, pause=self.request_pause, persist=persist,
+                    cached=cached if resume else None,
+                )
+            except GlowAuthError:
+                raise
+            except GlowError:
+                if track:
+                    # Store the failed interval before propagating the error.
+                    await self.hass.async_add_executor_job(cache.defer, resource_id, start, end, dt_util.utcnow())
+                raise
         return await self.hass.async_add_executor_job(cache.read, resource_id, start, end)
+
+    async def _recover_pending(self, stream, now):
+        """Retry at most two due windows per refresh; keep them until published."""
+        cache = self._readings_cache
+        rid = stream.resource.resource_id
+        recovered = {}
+        finished = []
+        for window in await self.hass.async_add_executor_job(cache.due, rid, now, 2):
+            try:
+                slots = await self._cached_readings(stream, window.start, window.end, resume=True, track=False)
+            except GlowAuthError:
+                raise
+            except GlowError as err:
+                await self.hass.async_add_executor_job(cache.defer, rid, window.start, window.end, now)
+                if isinstance(err, GlowRateLimitError):
+                    break
+                continue
+            recovered.update(slots)
+            finished.append((window.start, window.end))
+        return recovered, finished
 
     async def _async_fetch_backfill(self, stream: Stream, now: datetime) -> dict[datetime, float]:
         """Walk back in 10-day windows until data runs out or the backfill limit is reached."""
@@ -291,31 +320,50 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         return slots
 
     async def _async_sync_stream(
-        self, stream: Stream, stored: dict[str, Any], force_start: datetime | None
+        self, stream: Stream, stored: dict[str, Any], force_start: datetime | None, force_end: datetime | None
     ) -> StreamData:
         hass = self.hass
         now = dt_util.utcnow()
         now = now.replace(minute=(now.minute // 30) * 30, second=0, microsecond=0)
         result = StreamData(energy_id=stream.energy_id, cost_id=stream.cost_id)
         last = await async_last_stat(hass, stream.energy_id)
+        rid = stream.resource.resource_id
+        cache = self._readings_cache
+        recovered, finished = ({}, []) if force_start is not None else await self._recover_pending(stream, now)
+        fetched = []
 
         # 1. Fetch readings: everything on the first run, otherwise the look-back window
         #    (extended back to the last stored hour if Home Assistant was off for longer).
         if force_start is not None:
             fetch_start = floor_hour(force_start)
-            slots = await self._cached_readings(stream, fetch_start, now)
+            fetch_end = min(now, force_end) if force_end is not None else now
+            slots = await self._cached_readings(stream, fetch_start, fetch_end)
+            fetched.append((fetch_start, fetch_end))
         elif last is None:
             slots = await self._async_fetch_backfill(stream, now)
             fetch_start = floor_hour(min(slots)) if slots else None
         else:
             fetch_start = floor_hour(min(now - self.lookback, last[0]))
-            slots = await self._cached_readings(stream, fetch_start, now)
+            try:
+                slots = await self._cached_readings(stream, fetch_start, now)
+                fetched.append((fetch_start, now))
+            except GlowAuthError:
+                raise
+            except GlowError:
+                if not recovered:
+                    raise
+                slots = {}
+        # Keep newer values from the normal poll if the two ranges overlap.
+        slots = recovered | slots
+        if recovered:
+            fetch_start = min(floor_hour(min(recovered)), fetch_start or now)
         # Only complete pairs may replace previously recorded hourly totals.
         api_hours = complete_hours(slots)
         if slots:
             result.last_reading = max(slots) + timedelta(minutes=30)
         if fetch_start is None:
             _LOGGER.warning("Glow returned no readings for %s yet", stream.energy_id)
+            result.pending_windows = await hass.async_add_executor_job(cache.pending_count, rid)
             return result
 
         # 2. Decide where to start rewriting. A changed set of tariff overrides (or a
@@ -353,6 +401,12 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         result.window_start = write_start
         result.first_hour = min(first_stored, write_start) if first_stored else write_start
 
+        # Recorder jobs are queued at this point. Keep unresolved ranges on disk
+        # until their data has been submitted, never merely after an HTTP response.
+        for a, b in finished + fetched:
+            await hass.async_add_executor_job(cache.resolve, rid, a, b)
+        result.pending_windows = await hass.async_add_executor_job(cache.pending_count, rid)
+
         today = dt_util.now(TARIFF_TZ).date()
         today_start = datetime.combine(today, datetime.min.time(), TARIFF_TZ).astimezone(UTC)
         result.today_kwh = round(sum(v for h, v in changes.items() if h >= today_start), 3)
@@ -382,11 +436,16 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             stored["override_fingerprint"][stream.cost_id] = self._fingerprint(stream)
         return result
 
-    async def async_reimport(self, start: date) -> None:
-        """Re-import everything from a UK date onwards (service call)."""
+    async def async_reimport(self, start: date, end: date | None = None) -> None:
+        """Re-import an inclusive range of UK dates, or from start to now."""
+        today = dt_util.now(TARIFF_TZ).date()
+        if start > today or (end is not None and (end < start or end > today)):
+            raise GlowConnectionError("Invalid re-import date range")
         start_dt = datetime.combine(start, datetime.min.time(), TARIFF_TZ).astimezone(UTC)
+        end_dt = (datetime.combine(end + timedelta(days=1), datetime.min.time(), TARIFF_TZ).astimezone(UTC)
+                  if end is not None else None)
         try:
-            data = await self.async_sync(force_start=start_dt)
+            data = await self.async_sync(force_start=start_dt, force_end=end_dt)
         except GlowAuthError as err:
             self.config_entry.async_start_reauth(self.hass)
             raise ConfigEntryAuthFailed(str(err)) from err

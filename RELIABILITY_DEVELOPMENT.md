@@ -18,3 +18,7 @@ Next acceptance tests: HTTP 500 on 10-day/one-day requests, intermittent omissio
 ## 0.1.3-dev.2
 
 Independent per-meter current-day and tariff coordinators now own the existing sensor entities. Historical recorder sync retains its own scheduler. Daily costs use observed half-hour totals and current tariff/overrides; diagnostics report per-meter freshness/completeness. Zero-consumption hours are preserved; historical query boundaries align to completed half-hours. Updated the original fake client for cache persistence and added integration regression cases for isolated failures. The historical pending-window queue, global API request throttle, date-bounded reimport, and end-to-end qualification are outstanding. No claim of production readiness.
+
+## 0.1.3-dev.3
+
+Added SQLite pending ranges, retry backoff, bounded recovery per refresh, a shared API request-start gate and numeric Retry-After cooldown, plus an optional inclusive UK end_date for reimport. Queue counts are exposed in diagnostics. Recovery ranges are cleared when recorder work is queued; recorder transaction acknowledgement, persistent unscanned backfill cursor, automatic detection of all missing intervals, cancellation, HTTP-date Retry-After support and full CI remain outstanding. Requests that fail before successful initial backfill still rely on cached completed ranges and a subsequent first import. No production release.

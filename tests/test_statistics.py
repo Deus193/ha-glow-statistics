@@ -420,3 +420,18 @@ async def test_live_tariff_failure_keeps_usage(hass: HomeAssistant, summer_data,
     assert hass.states.get("sensor.glow_statistics_electricity_unit_rate").state == "unavailable"
     assert hass.states.get("sensor.glow_statistics_electricity_cost_today").state == "unavailable"
     assert float(hass.states.get("sensor.glow_statistics_electricity_consumption_today").state) == 5
+
+
+async def test_bounded_reimport_fetches_only_requested_uk_days(
+    hass: HomeAssistant, summer_data, config_entry
+) -> None:
+    await setup_integration(hass, config_entry)
+    summer_data.reading_calls.clear()
+    await hass.services.async_call(
+        DOMAIN, "reimport", {"start_date": "2026-07-01", "end_date": "2026-07-02"}, blocking=True
+    )
+    await settle(hass)
+    assert summer_data.reading_calls
+    for _, start, end in summer_data.reading_calls:
+        assert start == utc(2026, 6, 30, 23)
+        assert end == utc(2026, 7, 2, 23)

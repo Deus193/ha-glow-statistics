@@ -79,3 +79,32 @@ class AdaptiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls),1)
 
 if __name__=='__main__': unittest.main()
+
+
+class PendingWindowTests(unittest.TestCase):
+    def test_deferred_window_survives_restart_and_is_meter_specific(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cache.sqlite3"
+            ReadingCache(path).defer("electricity", START, START + DAY, START)
+            cache = ReadingCache(path)
+            self.assertEqual(cache.pending_count("electricity"), 1)
+            self.assertEqual(cache.due("electricity", START), [])
+            self.assertEqual(cache.due("gas", START + DAY), [])
+            due = cache.due("electricity", START + timedelta(minutes=15))
+            self.assertEqual(len(due), 1)
+            self.assertEqual(due[0].attempts, 1)
+            self.assertEqual(due[0].start, START)
+            cache.defer("electricity", START, START + DAY, START + DAY)
+            self.assertEqual(cache.due("electricity", START + DAY + timedelta(minutes=15)), [])
+            self.assertEqual(cache.due("electricity", START + DAY + timedelta(minutes=30))[0].attempts, 2)
+            cache.resolve("electricity", START, START + DAY)
+            self.assertEqual(cache.pending_count("electricity"), 0)
+
+    def test_resolution_does_not_remove_uncovered_ranges(self):
+        with tempfile.TemporaryDirectory() as d:
+            cache = ReadingCache(Path(d) / "cache.sqlite3")
+            cache.defer("gas", START, START + DAY, START)
+            cache.defer("gas", START + DAY, START + 2 * DAY, START)
+            cache.resolve("gas", START, START + DAY)
+            self.assertEqual(cache.pending_count("gas"), 1)
+            self.assertEqual(cache.due("gas", START + DAY)[0].start, START + DAY)

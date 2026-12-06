@@ -112,6 +112,10 @@ class GlowClient:
         self._token_exp: float = 0
         self.account_id: str | None = None
         self._lock = asyncio.Lock()
+        self._request_gate = asyncio.Lock()
+        self._next_request = 0.0
+        self._cooldown = 0.0
+        self.request_interval = 1.0
         # Pauses before retrying a failed GET (timeouts, HTTP 5xx; four times as long for 429).
         self.retry_delays: tuple[float, ...] = (5, 20, 60)
 
@@ -147,6 +151,14 @@ class GlowClient:
             if self._token is None or time.time() > self._token_exp - 3600:
                 await self.authenticate()
 
+    async def _wait_request(self) -> None:
+        """Space request starts across all coordinators sharing this client."""
+        loop = asyncio.get_running_loop()
+        async with self._request_gate:
+            while (delay := max(self._next_request, self._cooldown) - loop.time()) > 0:
+                await asyncio.sleep(delay)
+            self._next_request = loop.time() + self.request_interval
+
     async def _get(self, path: str, params: dict[str, Any] | None = None) -> Any:
         """GET with re-login on 401 and retries on timeouts, 5xx and 429."""
         await self._ensure_token()
@@ -154,6 +166,7 @@ class GlowClient:
         attempt = 0
         while True:
             attempt += 1
+            await self._wait_request()
             try:
                 async with self._session.get(
                     f"{API_BASE}{path}",
@@ -175,7 +188,12 @@ class GlowClient:
                     if resp.status in (401, 403):
                         raise GlowAuthError(f"Not authorised for {path}")
                     if resp.status == 429:
-                        error: GlowConnectionError = GlowRateLimitError(f"Rate limited on {path}")
+                        try:
+                            retry_after = max(0.0, float(resp.headers.get("Retry-After", "60")))
+                        except (TypeError, ValueError):
+                            retry_after = 60.0
+                        self._cooldown = max(self._cooldown, asyncio.get_running_loop().time() + retry_after)
+                        error: GlowConnectionError = GlowRateLimitError("Glowmarkt rate limit")
                     elif resp.status >= 500:
                         error = GlowServerError(f"HTTP {resp.status} on {path}")
                     elif resp.status != 200:

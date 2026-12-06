@@ -26,7 +26,7 @@ _LOGGER = logging.getLogger(__name__)
 PLATFORMS: list[Platform] = [Platform.SENSOR]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
-REIMPORT_SCHEMA = vol.Schema({vol.Required(ATTR_START_DATE): cv.date})
+REIMPORT_SCHEMA = vol.Schema({vol.Required(ATTR_START_DATE): cv.date, vol.Optional("end_date"): cv.date})
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
@@ -38,7 +38,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             raise ServiceValidationError(translation_domain=DOMAIN, translation_key="not_loaded")
         for entry in entries:
             try:
-                await entry.runtime_data.async_reimport(call.data[ATTR_START_DATE])
+                await entry.runtime_data.async_reimport(call.data[ATTR_START_DATE], call.data.get("end_date"))
             except ConfigEntryAuthFailed as err:
                 raise HomeAssistantError(str(err)) from err
             except GlowError as err:

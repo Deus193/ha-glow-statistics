@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import math
 from pathlib import Path
@@ -19,6 +20,14 @@ def _epoch(value: datetime) -> int:
     return int(value.timestamp())
 
 
+@dataclass(frozen=True, slots=True)
+class PendingWindow:
+    start: datetime
+    end: datetime
+    attempts: int
+    due: datetime
+
+
 class ReadingCache:
     """One SQLite file per config entry; every operation owns its connection."""
 
@@ -29,7 +38,65 @@ class ReadingCache:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         db = sqlite3.connect(self.path, timeout=15)
         db.execute("CREATE TABLE IF NOT EXISTS readings (resource TEXT NOT NULL, slot INTEGER NOT NULL, value REAL NOT NULL, PRIMARY KEY(resource, slot))")
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS pending (resource TEXT NOT NULL, start INTEGER NOT NULL, "
+            "end INTEGER NOT NULL, attempts INTEGER NOT NULL, due INTEGER NOT NULL, "
+            "PRIMARY KEY(resource,start,end))"
+        )
         return db
+
+    def defer(self, resource: str, start: datetime, end: datetime, now: datetime) -> None:
+        """Remember a failed range durably, with capped exponential backoff."""
+        a, b, current = _epoch(start), _epoch(end), _epoch(now)
+        if b <= a:
+            return
+        db = self._connect()
+        try:
+            with db:
+                row = db.execute(
+                    "SELECT attempts FROM pending WHERE resource=? AND start=? AND end=?",
+                    (resource, a, b),
+                ).fetchone()
+                attempts = (row[0] if row else 0) + 1
+                delay = min(86400, 900 * 2 ** min(attempts - 1, 7))
+                db.execute(
+                    "INSERT INTO pending VALUES (?,?,?,?,?) ON CONFLICT(resource,start,end) "
+                    "DO UPDATE SET attempts=excluded.attempts,due=excluded.due",
+                    (resource, a, b, attempts, current + delay),
+                )
+        finally:
+            db.close()
+
+    def due(self, resource: str, now: datetime, limit: int = 2) -> list[PendingWindow]:
+        db = self._connect()
+        try:
+            return [
+                PendingWindow(datetime.fromtimestamp(a, UTC), datetime.fromtimestamp(b, UTC),
+                              attempts, datetime.fromtimestamp(due, UTC))
+                for a, b, attempts, due in db.execute(
+                    "SELECT start,end,attempts,due FROM pending WHERE resource=? AND due<=? "
+                    "ORDER BY due,start LIMIT ?", (resource, _epoch(now), limit)
+                )
+            ]
+        finally:
+            db.close()
+
+    def resolve(self, resource: str, start: datetime, end: datetime) -> None:
+        """Clear queued ranges fully covered by a successful request."""
+        db = self._connect()
+        try:
+            with db:
+                db.execute("DELETE FROM pending WHERE resource=? AND start>=? AND end<=?",
+                           (resource, _epoch(start), _epoch(end)))
+        finally:
+            db.close()
+
+    def pending_count(self, resource: str) -> int:
+        db = self._connect()
+        try:
+            return db.execute("SELECT COUNT(*) FROM pending WHERE resource=?", (resource,)).fetchone()[0]
+        finally:
+            db.close()
 
     def save(self, resource: str, slots: dict[datetime, float]) -> None:
         rows = [(resource, _epoch(t), float(v)) for t, v in slots.items()
