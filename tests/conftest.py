@@ -78,13 +78,16 @@ class FakeGlow:
         return self.tariffs.get(resource_id)
 
     async def get_readings(
-        self, resource_id: str, start: datetime, end: datetime, pause: float = 0
+        self, resource_id: str, start: datetime, end: datetime, pause: float = 0, persist=None, cached=None
     ) -> dict[datetime, float]:
         self._check()
         if resource_id in self.failing_resources:
             raise GlowConnectionError("TimeoutError")
         self.reading_calls.append((resource_id, start, end))
-        return {t: v for t, v in self.slots.get(resource_id, {}).items() if start <= t < end}
+        result = {t: v for t, v in self.slots.get(resource_id, {}).items() if start <= t < end}
+        if persist is not None:
+            await persist(result)
+        return result
 
 
 @pytest.fixture(autouse=True)

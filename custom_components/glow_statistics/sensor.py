@@ -26,6 +26,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, NAME, TARIFF_TZ
 from .coordinator import GlowConfigEntry, GlowCoordinator, Stream, StreamData
+from .live import live_cost
 from .statistics import CURRENCY
 
 PARALLEL_UPDATES = 0
@@ -110,7 +111,7 @@ async def async_setup_entry(
     )
 
 
-class GlowSensor(CoordinatorEntity[GlowCoordinator], SensorEntity):
+class GlowSensor(CoordinatorEntity, SensorEntity):
     """A value from the latest import."""
 
     _attr_has_entity_name = True
@@ -119,7 +120,11 @@ class GlowSensor(CoordinatorEntity[GlowCoordinator], SensorEntity):
     def __init__(
         self, coordinator: GlowCoordinator, stream: Stream, description: GlowSensorDescription
     ) -> None:
-        super().__init__(coordinator)
+        self._usage = coordinator.consumption[stream.key]
+        self._tariff = coordinator.tariffs.get(stream.key)
+        self._is_price = description.key in ("unit_rate", "standing_charge")
+        self._is_cost = description.key == "cost_today"
+        super().__init__(self._tariff if self._is_price else self._usage)
         if stream.fuel.tariff_fuel is None and description.key == "consumption_today":
             description = replace(description, translation_key="export_today")
         self.entity_description = description
@@ -136,22 +141,37 @@ class GlowSensor(CoordinatorEntity[GlowCoordinator], SensorEntity):
             entry_type=DeviceEntryType.SERVICE,
         )
 
-    @property
-    def _data(self) -> StreamData | None:
-        if self.coordinator.data is None:
-            return None
-        return self.coordinator.data.streams.get(self._stream.key)
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        if self._is_cost and self._tariff is not None:
+            self.async_on_remove(self._tariff.async_add_listener(self.async_write_ha_state))
 
     @property
     def available(self) -> bool:
-        """Available once a run has produced data for this stream."""
-        return super().available and self._data is not None
+        if not super().available or self.native_value is None:
+            return False
+        return not self._is_cost or (
+            self._tariff is not None and self._tariff.last_update_success
+        )
 
     @property
     def native_value(self) -> float | datetime | None:
-        """Value from the latest run."""
-        data = self._data
-        return self.entity_description.value_fn(data) if data else None
+        """Read independently refreshed consumption and prices."""
+        if self._is_price:
+            prices = self._tariff.data if self._tariff else None
+            if prices is None:
+                return None
+            amount = prices.unit_rate if self.entity_description.key == "unit_rate" else prices.standing_charge
+            return round(amount / 100, 6)
+        usage = self._usage.data
+        if usage is None or usage.day != dt_util.now(TARIFF_TZ).date():
+            return None
+        if self._is_cost:
+            prices = self._tariff.data if self._tariff else None
+            return live_cost(usage, prices)
+        if self.entity_description.key == "last_reading":
+            return usage.last_reading
+        return usage.kwh
 
     @property
     def last_reset(self) -> datetime | None:

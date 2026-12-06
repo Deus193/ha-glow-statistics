@@ -46,6 +46,7 @@ from .statistics import (
 )
 from .tariffs import Prices, TariffResolver, fingerprint, overrides_for, record_api_tariff
 from .reliability import ReadingCache, complete_hours
+from .live import ConsumptionCoordinator, TariffCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 STORE_VERSION = 1
@@ -147,6 +148,14 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         self._sync_lock = asyncio.Lock()
         self.request_pause = REQUEST_PAUSE
         self._readings_cache = ReadingCache(hass.config.path(".storage", f"{DOMAIN}.{entry.entry_id}.sqlite3"))
+        self.consumption = {
+            stream.key: ConsumptionCoordinator(hass, entry, client, stream, self._readings_cache)
+            for stream in self.streams
+        }
+        self.tariffs = {
+            stream.key: TariffCoordinator(hass, entry, client, stream)
+            for stream in self.streams if stream.cost_id
+        }
 
     # ---------------------------------------------------------------- helpers
 
@@ -255,7 +264,7 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
     async def _async_fetch_backfill(self, stream: Stream, now: datetime) -> dict[datetime, float]:
         """Walk back in 10-day windows until data runs out or the backfill limit is reached."""
         slots: dict[datetime, float] = {}
-        limit = now - self.backfill
+        limit = floor_hour(now - self.backfill)
         end, empty, seen = now, 0, False
         # Stable UTC midnight boundaries allow complete historical ranges to be reused.
         while end > limit:
@@ -286,6 +295,7 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
     ) -> StreamData:
         hass = self.hass
         now = dt_util.utcnow()
+        now = now.replace(minute=(now.minute // 30) * 30, second=0, microsecond=0)
         result = StreamData(energy_id=stream.energy_id, cost_id=stream.cost_id)
         last = await async_last_stat(hass, stream.energy_id)
 
@@ -329,7 +339,7 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             write_start = min(first_stored or fetch_start, fetch_start)
         elif base == 0.0:
             # Nothing stored before: start at the first hour with data, not at an empty window.
-            with_data = [h for h, v in changes.items() if h >= write_start and v > 0]
+            with_data = [h for h in changes if h >= write_start]
             if with_data:
                 write_start = max(write_start, min(with_data))
         hours = [h for h in changes if h >= write_start]

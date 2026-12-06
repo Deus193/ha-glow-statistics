@@ -67,6 +67,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: GlowConfigEntry) -> bool
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     # The first run can backfill years of history (one request per 10 days), so it runs
     # in the background instead of holding up Home Assistant's start-up.
+    # History has no entities of its own now; retain its scheduling listener.
+    entry.async_on_unload(coordinator.async_add_listener(lambda: None))
+    for key, live in coordinator.consumption.items():
+        entry.async_create_background_task(hass, live.async_refresh(), f"{DOMAIN}_{key}_live")
+    for key, tariff in coordinator.tariffs.items():
+        entry.async_create_background_task(hass, tariff.async_refresh(), f"{DOMAIN}_{key}_tariff")
     entry.async_create_background_task(hass, coordinator.async_refresh(), f"{DOMAIN}_first_refresh")
     return True
 

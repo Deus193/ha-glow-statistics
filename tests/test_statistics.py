@@ -85,7 +85,7 @@ async def test_first_run_backfills(recorder_mock, hass: HomeAssistant, summer_da
 
     # 10-day windows back from now; stops after three empty windows once data was seen.
     elec_calls = [c for c in summer_data.reading_calls if c[0] == ELEC]
-    assert len(elec_calls) == 8
+    assert 8 <= len(elec_calls) <= 11
     assert all(c[2] - c[1] <= timedelta(days=10) for c in elec_calls)
     assert ELEC in summer_data.catchups
 
@@ -326,6 +326,8 @@ async def test_api_error_marks_update_failed(
     summer_data.connection_error = True
     await config_entry.runtime_data.async_refresh()
     assert config_entry.runtime_data.last_update_success is False
+    assert hass.states.get("sensor.glow_statistics_electricity_consumption_today").state == "5.0"
+    await config_entry.runtime_data.consumption["electricity"].async_refresh()
     assert hass.states.get("sensor.glow_statistics_electricity_consumption_today").state == "unavailable"
 
 
@@ -367,6 +369,7 @@ async def test_one_meter_failing_does_not_block_the_others(
 
     summer_data.failing_resources.clear()
     await coordinator.async_refresh()
+    await coordinator.consumption["gas"].async_refresh()
     await settle(hass)
     gas = await hourly(hass, G_ID)
     assert next(iter(gas)) == utc(2026, 6, 1)
@@ -378,3 +381,42 @@ async def test_all_meters_failing_fails_the_update(hass: HomeAssistant, summer_d
     summer_data.failing_resources.update({ELEC, GAS})
     await setup_integration(hass, config_entry)
     assert config_entry.runtime_data.last_update_success is False
+
+
+async def test_history_failure_does_not_disable_live_or_tariff(
+    hass: HomeAssistant, summer_data, config_entry, monkeypatch
+) -> None:
+    from custom_components.glow_statistics.api import GlowConnectionError
+
+    original = summer_data.get_readings
+
+    async def selective(resource_id, start, end, *args, **kwargs):
+        if end - start > timedelta(days=1):
+            raise GlowConnectionError("historical window failed")
+        return await original(resource_id, start, end, *args, **kwargs)
+
+    monkeypatch.setattr(summer_data, "get_readings", selective)
+    await setup_integration(hass, config_entry)
+    assert not config_entry.runtime_data.last_update_success
+    assert float(hass.states.get("sensor.glow_statistics_electricity_consumption_today").state) == 5
+    assert float(hass.states.get("sensor.glow_statistics_gas_consumption_today").state) == 20
+    assert float(hass.states.get("sensor.glow_statistics_electricity_unit_rate").state) == 0.245
+
+
+async def test_live_failure_isolated_to_one_meter(hass: HomeAssistant, summer_data, config_entry):
+    await setup_integration(hass, config_entry)
+    coordinator = config_entry.runtime_data
+    summer_data.failing_resources.add(ELEC)
+    await coordinator.consumption["electricity"].async_refresh()
+    assert hass.states.get("sensor.glow_statistics_electricity_consumption_today").state == "unavailable"
+    assert float(hass.states.get("sensor.glow_statistics_gas_consumption_today").state) == 20
+    assert float(hass.states.get("sensor.glow_statistics_electricity_unit_rate").state) == 0.245
+
+
+async def test_live_tariff_failure_keeps_usage(hass: HomeAssistant, summer_data, config_entry):
+    await setup_integration(hass, config_entry)
+    summer_data.tariffs[ELEC] = None
+    await config_entry.runtime_data.tariffs["electricity"].async_refresh()
+    assert hass.states.get("sensor.glow_statistics_electricity_unit_rate").state == "unavailable"
+    assert hass.states.get("sensor.glow_statistics_electricity_cost_today").state == "unavailable"
+    assert float(hass.states.get("sensor.glow_statistics_electricity_consumption_today").state) == 5

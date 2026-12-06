@@ -14,3 +14,7 @@ Run standalone regression tests: `python -m unittest discover -s tests -p test_r
 Known limitations: cache persistence does not imply immediate recorder publication; a terminal request error still stops the meter sync. Partial historical intervals may require another run; upstream recorder gap representation and daily sensor aggregation need further review. Separate live/tariff coordinators, durable pending-window queue, range selection, data-freshness diagnostics and Home Assistant 2026.12 end-to-end validation are outstanding. Do not install over a production instance without a backup and staging test.
 
 Next acceptance tests: HTTP 500 on 10-day/one-day requests, intermittent omissions, restart during backfill, recorder idempotency and corrections, tariffs and gas, DST transitions, full Home Assistant setup/reload/unload, and actual account comparison against Bright.
+
+## 0.1.3-dev.2
+
+Independent per-meter current-day and tariff coordinators now own the existing sensor entities. Historical recorder sync retains its own scheduler. Daily costs use observed half-hour totals and current tariff/overrides; diagnostics report per-meter freshness/completeness. Zero-consumption hours are preserved; historical query boundaries align to completed half-hours. Updated the original fake client for cache persistence and added integration regression cases for isolated failures. The historical pending-window queue, global API request throttle, date-bounded reimport, and end-to-end qualification are outstanding. No claim of production readiness.

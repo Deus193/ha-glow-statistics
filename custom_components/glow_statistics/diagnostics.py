@@ -35,5 +35,16 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: GlowCon
             key: {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in asdict(r).items()}
             for key, r in (data.streams.items() if data else [])
         },
+        "history_failed_streams": sorted(data.failed) if data else [],
+        "live": {
+            key: {
+                "success": live.last_update_success,
+                "last_reading": live.data.last_reading.isoformat() if live.data and live.data.last_reading else None,
+                "slots_received": live.data.slots_received if live.data else 0,
+                "slots_expected": live.data.slots_expected if live.data else 0,
+            }
+            for key, live in coordinator.consumption.items()
+        },
+        "tariffs": {key: tariff.last_update_success for key, tariff in coordinator.tariffs.items()},
         "tariff_history": stored.get("tariff_history", {}),
     }
