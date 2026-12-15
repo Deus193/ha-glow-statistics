@@ -15,12 +15,14 @@ from homeassistant.components.recorder.statistics import (
 )
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
 )
 
+from custom_components.glow_statistics.api import GlowConnectionError
 from custom_components.glow_statistics.const import DOMAIN, TARIFF_TZ
 
 from .conftest import ELEC, GAS, utc
@@ -378,3 +380,38 @@ async def test_all_meters_failing_fails_the_update(hass: HomeAssistant, summer_d
     summer_data.failing_resources.update({ELEC, GAS})
     await setup_integration(hass, config_entry)
     assert config_entry.runtime_data.last_update_success is False
+
+
+@pytest.mark.parametrize("change_start", [False, True])
+async def test_retry_manual_reimport(
+    hass: HomeAssistant, summer_data, config_entry, monkeypatch, change_start
+) -> None:
+    """A retry reuses successful windows only for the same meter and start date."""
+    await setup_integration(hass, config_entry)
+    calls = []
+    read = summer_data.get_readings
+
+    async def interrupt(rid, start, end, pause=0):
+        if rid == ELEC:
+            calls.append((start, end))
+            if len(calls) == 2:
+                raise GlowConnectionError("window failed")
+        return await read(rid, start, end, pause)
+
+    monkeypatch.setattr(summer_data, "get_readings", interrupt)
+    first = utc(2026, 6, 2, 12)
+    summer_data.slots[ELEC][first] = 0.75
+    data = {"start_date": "2026-06-01"}
+    with pytest.raises(HomeAssistantError, match="window failed"):
+        await hass.services.async_call(DOMAIN, "reimport", data, blocking=True)
+    await settle(hass)
+    assert changes(await hourly(hass, E_ID))[first] == 0.5
+    assert len(calls) == 2
+    if change_start:
+        data["start_date"] = "2026-06-12"
+    await hass.services.async_call(DOMAIN, "reimport", data, blocking=True)
+    await settle(hass)
+    assert calls[2][0] == (utc(2026, 6, 11, 23) if change_start else calls[1][0])
+    assert changes(await hourly(hass, E_ID))[first] == (0.5 if change_start else 1.0)
+    assert changes(await hourly(hass, G_ID))[first] == 2.0
+    assert not config_entry.runtime_data.data.failed

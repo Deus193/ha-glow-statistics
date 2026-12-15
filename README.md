@@ -141,7 +141,10 @@ meter's m³ by Glow. There is no m³ statistic. kWh is what UK suppliers bill.
 * Hours Glow has no data for yet are not written. The statistics end at the newest reading.
 * **Re-import:** the `glow_statistics.reimport` action (Developer tools → Actions) fetches
   everything from a date onwards and rewrites from there. Use it to fill a gap older than the window
-  or to extend the backfill:
+  or to extend the backfill. If a readings request fails, run the action again with the same
+  start date. The affected meter reuses completed 10-day windows in memory and retries the
+  failed window. Other meters that finished are fetched afresh. A different start date,
+  integration reload or restart discards unfinished progress. For example:
 
   ```yaml
   action: glow_statistics.reimport
