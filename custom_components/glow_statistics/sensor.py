@@ -25,7 +25,8 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, NAME, TARIFF_TZ
-from .coordinator import GlowConfigEntry, GlowCoordinator, Stream, StreamData
+from .coordinator import GlowConfigEntry, StreamData
+from .live import LiveMeter
 from .statistics import CURRENCY
 
 PARALLEL_UPDATES = 0
@@ -102,29 +103,45 @@ async def async_setup_entry(
 ) -> None:
     """Create sensors for every stream."""
     coordinator = entry.runtime_data
-    async_add_entities(
-        GlowSensor(coordinator, stream, description)
-        for stream in coordinator.streams
-        for description in SENSORS
-        if stream.cost_id or not description.cost_only
-    )
+    # Keep history scheduled even if all latest-reading entities are disabled.
+    entry.async_on_unload(coordinator.async_add_listener(lambda: None))
+    await coordinator.async_stored()
+    entities = []
+    for stream in coordinator.streams:
+        live = LiveMeter(coordinator, stream)
+        entities.extend(
+            GlowSensor(live, description)
+            for description in SENSORS
+            if stream.cost_id or not description.cost_only
+        )
+        entry.async_create_background_task(hass, live.usage.async_refresh(), f"{DOMAIN}_{stream.key}_today")
+        if stream.cost_id:
+            entry.async_create_background_task(
+                hass, live.tariff.async_refresh(), f"{DOMAIN}_{stream.key}_tariff"
+            )
+    async_add_entities(entities)
 
 
-class GlowSensor(CoordinatorEntity[GlowCoordinator], SensorEntity):
-    """A value from the latest import."""
+class GlowSensor(CoordinatorEntity, SensorEntity):
+    """A sensor driven by its own data source."""
 
     _attr_has_entity_name = True
     entity_description: GlowSensorDescription
 
-    def __init__(
-        self, coordinator: GlowCoordinator, stream: Stream, description: GlowSensorDescription
-    ) -> None:
-        super().__init__(coordinator)
+    def __init__(self, live: LiveMeter, description: GlowSensorDescription) -> None:
+        self._live = live
+        stream = live.stream
+        if description.key == "last_reading":
+            super().__init__(live.history)
+        elif description.resets_daily:
+            super().__init__(live.usage)
+        else:
+            super().__init__(live.tariff)
         if stream.fuel.tariff_fuel is None and description.key == "consumption_today":
             description = replace(description, translation_key="export_today")
         self.entity_description = description
         self._stream = stream
-        entry = coordinator.config_entry
+        entry = live.history.config_entry
         self._attr_unique_id = f"{entry.unique_id}_{stream.key}_{description.key}"
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, f"{entry.unique_id}_{stream.key}")},
@@ -136,11 +153,31 @@ class GlowSensor(CoordinatorEntity[GlowCoordinator], SensorEntity):
             entry_type=DeviceEntryType.SERVICE,
         )
 
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        if self.entity_description.key == "cost_today":
+            self.async_on_remove(self._live.tariff.async_add_listener(self._handle_coordinator_update))
+
     @property
     def _data(self) -> StreamData | None:
-        if self.coordinator.data is None:
-            return None
-        return self.coordinator.data.streams.get(self._stream.key)
+        live = self._live
+        if self.entity_description.key == "last_reading":
+            return live.history.data.streams.get(self._stream.key) if live.history.data else None
+        day = dt_util.now(TARIFF_TZ).date()
+        result = StreamData(self._stream.energy_id, self._stream.cost_id)
+        if self.entity_description.resets_daily:
+            if not live.usage.data or live.usage.data[0] != day:
+                return None
+            result.today_kwh = live.usage.data[1]
+        if self.entity_description.cost_only:
+            if not live.tariff.last_update_success or not live.tariff.data or live.tariff.data[0] != day:
+                return None
+            result.prices = live.tariff.data[1]
+            if result.prices and result.today_kwh is not None:
+                result.today_cost = round(
+                    (result.today_kwh * result.prices.unit_rate + result.prices.standing_charge) / 100, 6
+                )
+        return result
 
     @property
     def available(self) -> bool:

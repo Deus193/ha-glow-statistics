@@ -30,6 +30,12 @@ also adds a few sensors for cards and automations:
 | `sensor.glow_statistics_<fuel>_standing_charge` | standing charge in use today (GBP/day) | `measurement` |
 | `sensor.glow_statistics_<fuel>_latest_reading` | end of the newest half-hour Glow has | timestamp (diagnostic) |
 
+Today's totals and current prices poll independently at the configured interval, even during a
+long history import. Latest reading still follows the history import. Today's totals use completed
+half-hours seen since UK midnight. They are unknown until the first reading arrives, and may be
+partial. A measured zero counts, including the daily standing charge for a priced meter. Earlier
+slots omitted from a later response are kept in memory for that UK day, until reload or restart.
+
 For the Energy dashboard, use the `glow_statistics:` statistics, not the "today" sensors. The
 sensors only see readings that arrive before midnight, just like a "usage today" sensor.
 
@@ -157,7 +163,9 @@ meter's m³ by Glow. There is no m³ statistic. kWh is what UK suppliers bill.
 The integration uses `https://api.glowmarkt.com/api/v0-1/` with the Bright app's public
 `applicationId`, following Glowmarkt's *API Description Individual User* (v1.7). The login token
 lasts 7 days and is reused. Requests are spaced out during a backfill. A normal refresh makes about
-three requests per fuel per hour.
+five requests per metered fuel at the default hourly interval (history, catchup, current-day
+readings and separate tariff lookups for history and live prices). A live tariff override skips
+one lookup.
 
 ## Troubleshooting
 

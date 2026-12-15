@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, date, datetime, timedelta
 from itertools import pairwise
 
@@ -21,6 +22,7 @@ from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
 )
 
+from custom_components.glow_statistics.api import GlowTariff
 from custom_components.glow_statistics.const import DOMAIN, TARIFF_TZ
 
 from .conftest import ELEC, GAS, utc
@@ -85,7 +87,8 @@ async def test_first_run_backfills(recorder_mock, hass: HomeAssistant, summer_da
 
     # 10-day windows back from now; stops after three empty windows once data was seen.
     elec_calls = [c for c in summer_data.reading_calls if c[0] == ELEC]
-    assert len(elec_calls) == 8
+    assert (ELEC, utc(2026, 7, 14, 23), utc(2026, 7, 15, 10, 20)) in elec_calls
+    assert len(elec_calls) == 9
     assert all(c[2] - c[1] <= timedelta(days=10) for c in elec_calls)
     assert ELEC in summer_data.catchups
 
@@ -324,6 +327,7 @@ async def test_api_error_marks_update_failed(
     """A connection problem fails the update and keeps the statistics."""
     await setup_integration(hass, config_entry)
     summer_data.connection_error = True
+    await refresh_today(hass)
     await config_entry.runtime_data.async_refresh()
     assert config_entry.runtime_data.last_update_success is False
     assert hass.states.get("sensor.glow_statistics_electricity_consumption_today").state == "unavailable"
@@ -364,8 +368,10 @@ async def test_one_meter_failing_does_not_block_the_others(
     assert not await hourly(hass, G_ID)
     assert hass.states.get("sensor.glow_statistics_electricity_consumption_today").state == "5.0"
     assert hass.states.get("sensor.glow_statistics_gas_consumption_today").state == "unavailable"
+    assert float(hass.states.get("sensor.glow_statistics_gas_unit_rate").state) == 0.06
 
     summer_data.failing_resources.clear()
+    await refresh_today(hass, "gas")
     await coordinator.async_refresh()
     await settle(hass)
     gas = await hourly(hass, G_ID)
@@ -378,3 +384,79 @@ async def test_all_meters_failing_fails_the_update(hass: HomeAssistant, summer_d
     summer_data.failing_resources.update({ELEC, GAS})
     await setup_integration(hass, config_entry)
     assert config_entry.runtime_data.last_update_success is False
+
+
+async def refresh_today(
+    hass: HomeAssistant, fuel: str = "electricity", key: str = "consumption_today"
+) -> None:
+    assert await async_setup_component(hass, "homeassistant", {})
+    await hass.services.async_call(
+        "homeassistant",
+        "update_entity",
+        {"entity_id": f"sensor.glow_statistics_{fuel}_{key}"},
+        blocking=True,
+    )
+
+
+async def test_live_during_blocked_history(hass, summer_data, config_entry, monkeypatch) -> None:
+    """Both live sources can change while the initial backfill is blocked."""
+    blocked, release = asyncio.Event(), asyncio.Event()
+    read = summer_data.get_readings
+
+    async def hold_history(rid, start, end, pause=0):
+        if end - start > timedelta(days=2):
+            blocked.set()
+            await release.wait()
+        return await read(rid, start, end, pause)
+
+    monkeypatch.setattr(summer_data, "get_readings", hold_history)
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    prefix = "sensor.glow_statistics_electricity_"
+    try:
+        async with asyncio.timeout(10):
+            await blocked.wait()
+            await hass.async_block_till_done()
+            assert float(hass.states.get(prefix + "consumption_today").state) == 5.0
+            assert float(hass.states.get(prefix + "unit_rate").state) == 0.245
+            summer_data.fill(ELEC, utc(2026, 7, 15, 9), utc(2026, 7, 15, 10), 0.25)
+            summer_data.tariffs[ELEC] = GlowTariff(unit_rate=30, standing_charge=40)
+            await refresh_today(hass)
+            await refresh_today(hass, key="unit_rate")
+            assert float(hass.states.get(prefix + "consumption_today").state) == 5.5
+            assert float(hass.states.get(prefix + "cost_today").state) == pytest.approx(2.05)
+    finally:
+        release.set()
+        await settle(hass)
+    assert float(hass.states.get(prefix + "unit_rate").state) == 0.30
+    assert await hourly(hass, E_ID)
+
+
+async def test_live_unknown_and_zero(hass, fake_glow, freezer, config_entry) -> None:
+    """No readings is unknown, while a measured zero includes the standing charge."""
+    freezer.move_to("2026-07-15 00:15:00+00:00")
+    fake_glow.slots[ELEC][utc(2026, 7, 15)] = 1.0  # Still in progress.
+    await setup_integration(hass, config_entry)
+    prefix = "sensor.glow_statistics_electricity_"
+    assert hass.states.get(prefix + "consumption_today").state == "unknown"
+    assert hass.states.get(prefix + "cost_today").state == "unknown"
+    assert float(hass.states.get(prefix + "unit_rate").state) == 0.245
+    fake_glow.slots[ELEC][utc(2026, 7, 14, 23)] = 0.0
+    await refresh_today(hass)
+    assert float(hass.states.get(prefix + "consumption_today").state) == 0.0
+    assert float(hass.states.get(prefix + "cost_today").state) == 0.5
+
+
+async def test_live_rollover(hass, fake_glow, freezer, config_entry) -> None:
+    """Omitted slots survive a partial response, but never cross the UK day boundary."""
+    freezer.move_to("2026-07-15 22:40:00+00:00")
+    fake_glow.slots[ELEC][utc(2026, 7, 15, 22)] = 0.25
+    await setup_integration(hass, config_entry)
+    fake_glow.slots[ELEC].clear()
+    await refresh_today(hass)
+    entity = "sensor.glow_statistics_electricity_consumption_today"
+    assert float(hass.states.get(entity).state) == 0.25
+    freezer.move_to("2026-07-15 23:15:00+00:00")
+    await refresh_today(hass)
+    assert hass.states.get(entity).state == "unknown"
+    assert hass.states.get(entity).attributes["last_reset"] == "2026-07-15T23:00:00+00:00"
