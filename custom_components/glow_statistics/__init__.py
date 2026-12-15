@@ -19,14 +19,14 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.typing import ConfigType
 
 from .api import GlowAuthError, GlowClient, GlowError
-from .const import ATTR_START_DATE, DOMAIN, SERVICE_REIMPORT
+from .const import ATTR_END_DATE, ATTR_START_DATE, DOMAIN, SERVICE_REIMPORT
 from .coordinator import GlowConfigEntry, GlowCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS: list[Platform] = [Platform.SENSOR]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
-REIMPORT_SCHEMA = vol.Schema({vol.Required(ATTR_START_DATE): cv.date})
+REIMPORT_SCHEMA = vol.Schema({vol.Required(ATTR_START_DATE): cv.date, vol.Optional(ATTR_END_DATE): cv.date})
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
@@ -38,7 +38,9 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             raise ServiceValidationError(translation_domain=DOMAIN, translation_key="not_loaded")
         for entry in entries:
             try:
-                await entry.runtime_data.async_reimport(call.data[ATTR_START_DATE])
+                await entry.runtime_data.async_reimport(
+                    call.data[ATTR_START_DATE], call.data.get(ATTR_END_DATE)
+                )
             except ConfigEntryAuthFailed as err:
                 raise HomeAssistantError(str(err)) from err
             except GlowError as err:

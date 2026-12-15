@@ -109,16 +109,23 @@
   "exceptions": {
     "not_loaded": {
       "message": "Glow Statistics is not set up or not loaded."
+    },
+    "invalid_reimport_range": {
+      "message": "The end date must be on or after the start date and no later than today (UK time)."
     }
   },
   "services": {
     "reimport": {
       "name": "Re-import",
-      "description": "Fetch all readings from a date onwards again and rewrite the statistics from there (for example after a long outage or to extend the backfill).",
+      "description": "Fetch readings from a date, optionally through an inclusive end date, and rewrite the statistics from there (for example after a long outage or to extend the backfill).",
       "fields": {
         "start_date": {
           "name": "Start date",
           "description": "First UK day to re-import."
+        },
+        "end_date": {
+          "name": "End date",
+          "description": "Last UK day to fetch, inclusive. Leave blank to fetch up to now."
         }
       }
     }
