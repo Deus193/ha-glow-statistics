@@ -21,6 +21,7 @@ from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
 )
 
+from custom_components.glow_statistics.api import GlowConnectionError
 from custom_components.glow_statistics.const import DOMAIN, TARIFF_TZ
 
 from .conftest import ELEC, GAS, utc
@@ -378,3 +379,42 @@ async def test_all_meters_failing_fails_the_update(hass: HomeAssistant, summer_d
     summer_data.failing_resources.update({ELEC, GAS})
     await setup_integration(hass, config_entry)
     assert config_entry.runtime_data.last_update_success is False
+
+
+@pytest.mark.parametrize("failed_call", [3, 8])
+async def test_backfill_retries_only_failed_window(
+    hass: HomeAssistant, summer_data, freezer, config_entry, monkeypatch, failed_call
+) -> None:
+    """Resume after data or empty windows, retaining the original scan boundaries."""
+    calls = []
+    read = summer_data.get_readings
+
+    async def interrupt(rid, start, end, pause=0):
+        if rid == ELEC:
+            calls.append((start, end))
+            if len(calls) == failed_call:
+                raise GlowConnectionError("window failed")
+        return await read(rid, start, end, pause)
+
+    monkeypatch.setattr(summer_data, "get_readings", interrupt)
+    await setup_integration(hass, config_entry)
+    assert len(calls) == failed_call
+    assert not await hourly(hass, E_ID)
+    assert await hourly(hass, G_ID)
+    freezer.move_to("2026-07-15 12:20:00+00:00")
+    summer_data.fill(ELEC, utc(2026, 7, 15, 9), utc(2026, 7, 15, 12), 0.25)
+    await config_entry.runtime_data.async_refresh()
+    await settle(hass)
+
+    assert calls[failed_call] == calls[failed_call - 1]
+    assert len(calls) == 10  # Eight windows, one retry and one catch-up.
+    assert calls[-1] == (utc(2026, 7, 15, 8), utc(2026, 7, 15, 12, 20))
+    rows = await hourly(hass, E_ID)
+    assert next(iter(rows)) == utc(2026, 6, 1)
+    assert rows[utc(2026, 7, 15, 11)] == pytest.approx(44 * 12 + 12 * 0.5)
+    assert_monotonic(rows)
+    assert not config_entry.runtime_data.data.failed
+    calls.clear()
+    await config_entry.runtime_data.async_refresh()
+    await settle(hass)
+    assert calls == [(utc(2026, 7, 5, 12), utc(2026, 7, 15, 12, 20))]
