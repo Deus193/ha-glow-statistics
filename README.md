@@ -131,8 +131,9 @@ meter's m³ by Glow. There is no m³ statistic. kWh is what UK suppliers bill.
   sums them into UTC hours, which is how Home Assistant stores statistics.
 * **First run:** it fetches everything as far back as Glow has data and writes one row per hour,
   with a running total starting at 0. If a readings request fails, the next refresh retries
-  the failed window and reuses completed windows for that meter. Statistics are written once
-  the scan finishes. Progress is held in memory and is lost on reload or restart.
+  the failed window and reuses completed windows for that meter, including when catching up
+  after a long interruption. Statistics are written once the scan finishes. Progress is held
+  in memory and is lost on reload or restart.
 * **Every refresh:** it asks Glow to fetch outstanding DCC data (`catchup`), then fetches the
   look-back window. It merges the readings with what is already stored and rewrites every hour from
   the start of the window. The running total continues from the last stored hour before the window.

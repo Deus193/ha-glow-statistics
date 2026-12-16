@@ -92,6 +92,7 @@ class BackfillProgress:
     cursor: datetime
     slots: dict[datetime, float] = field(default_factory=dict)
     empty: int = 0
+    catchup_cursor: datetime | None = None
 
 
 @dataclass(slots=True)
@@ -262,11 +263,17 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             if self.request_pause:
                 await asyncio.sleep(self.request_pause)
         if now > progress.started:
-            # Include readings that arrived while the scan was interrupted.
-            # Recheck the latest hour in case the meter was behind when the scan began.
-            latest = max(slots, default=progress.started)
-            catchup_start = floor_hour(max(latest, progress.started - MAX_PT30M_SPAN))
-            slots.update(await self.client.get_readings(rid, catchup_start, now, pause=self.request_pause))
+            if progress.catchup_cursor is None:
+                # Recheck the latest hour in case the meter was behind when the scan began.
+                latest = max(slots, default=progress.started)
+                progress.catchup_cursor = floor_hour(max(latest, progress.started - MAX_PT30M_SPAN))
+            # Keep each completed request even when catching up takes multiple API windows.
+            while progress.catchup_cursor < now:
+                end = min(progress.catchup_cursor + MAX_PT30M_SPAN, now)
+                slots.update(await self.client.get_readings(rid, progress.catchup_cursor, end))
+                progress.catchup_cursor = end
+                if end < now and self.request_pause:
+                    await asyncio.sleep(self.request_pause)
         del self._backfills[rid]
         _LOGGER.info(
             "Backfilled %s readings for %s (%s to %s)",
@@ -294,9 +301,8 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             )
             # A manual repair during an interrupted scan takes precedence over older samples.
             if pending := self._backfills.get(stream.resource.resource_id):
-                pending.slots.update(
-                    {t: v for t, v in slots.items() if pending.cursor <= t < pending.started}
-                )
+                covered_end = max(pending.started, pending.catchup_cursor or pending.started)
+                pending.slots.update({t: v for t, v in slots.items() if pending.cursor <= t < covered_end})
         elif last is None or stream.resource.resource_id in self._backfills:
             slots = await self._async_fetch_backfill(stream, now)
             fetch_start = floor_hour(min(slots)) if slots else None
