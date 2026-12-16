@@ -363,7 +363,10 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             if rebuild_cost:
                 cost_base = 0.0
             else:
-                cost_base, _, _ = await async_window(hass, stream.cost_id, write_start)
+                cost_base, stored_costs, _ = await async_window(hass, stream.cost_id, write_start)
+                if force_end is not None:
+                    # Rebase later sums without repricing those hours from rounded recorder kWh.
+                    costs.update({h: value for h, value in stored_costs.items() if force_end <= h <= end})
             cost_rows = build_rows(costs, write_start, end, cost_base, 6)
             async_add_external_statistics(
                 hass,

@@ -311,6 +311,9 @@ async def test_bounded_reimport_service(
     recorder_mock, hass: HomeAssistant, summer_data, config_entry
 ) -> None:
     """Only the requested UK day is fetched; subsequent hourly deltas survive rebasing."""
+    start, end = utc(2026, 6, 9, 23), utc(2026, 6, 10, 23)
+    # Recorded kWh is rounded to three decimals. Repricing the next hour from it loses precision.
+    summer_data.fill(ELEC, end, end + timedelta(hours=1), 0.2502)
     await setup_integration(hass, config_entry)
     before = await hourly(hass, E_ID)
     before_cost = await hourly(hass, E_COST)
@@ -318,7 +321,6 @@ async def test_bounded_reimport_service(
         fuel: hass.states.get(f"sensor.glow_statistics_{fuel}_latest_reading").state
         for fuel in ("electricity", "gas")
     }
-    start, end = utc(2026, 6, 9, 23), utc(2026, 6, 10, 23)
     summer_data.fill(ELEC, start, end, 0.5)
     # A correction outside the requested range must not be fetched.
     summer_data.fill(ELEC, end, end + timedelta(hours=1), 2.0)
@@ -338,7 +340,10 @@ async def test_bounded_reimport_service(
     assert all(deltas[h] == 1.0 for h in after if start <= h < end)
     assert changes(after)[end] == changes(before)[end]
     assert after[end] == pytest.approx(before[end] + 12.0)
+    old_costs, new_costs = changes(before_cost), changes(after_cost)
+    assert all(new_costs[h] == value for h, value in old_costs.items() if h >= end)
     assert after_cost[end] == pytest.approx(before_cost[end] + 12.0 * 0.245)
+    assert after_cost[max(after_cost)] == pytest.approx(before_cost[max(before_cost)] + 12.0 * 0.245)
     for fuel, latest in before_latest.items():
         assert hass.states.get(f"sensor.glow_statistics_{fuel}_latest_reading").state == latest
 
