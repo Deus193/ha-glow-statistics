@@ -413,14 +413,18 @@ async def test_retry_manual_reimport(
     await settle(hass)
     assert changes(await hourly(hass, E_ID))[first] == 0.5
     assert len(calls) == 2
+    gas_calls = sum(rid == GAS for rid, _, _ in summer_data.reading_calls)
     if change_start:
         data["start_date"] = "2026-06-12"
     await hass.services.async_call(DOMAIN, "reimport", data, blocking=True)
     await settle(hass)
     assert calls[2][0] == (utc(2026, 6, 11, 23) if change_start else calls[1][0])
+    new_gas_calls = sum(rid == GAS for rid, _, _ in summer_data.reading_calls)
+    assert (new_gas_calls > gas_calls) is change_start
     assert changes(await hourly(hass, E_ID))[first] == (0.5 if change_start else 1.0)
     assert changes(await hourly(hass, G_ID))[first] == 2.0
     assert not config_entry.runtime_data.data.failed
+    assert not config_entry.runtime_data._reimports
 
 
 @pytest.mark.parametrize("switch_dates", [False, True])

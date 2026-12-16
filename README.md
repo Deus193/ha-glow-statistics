@@ -143,9 +143,10 @@ meter's m³ by Glow. There is no m³ statistic. kWh is what UK suppliers bill.
   everything from a date onwards and rewrites from there. Use it to fill a gap older than the window
   or to extend the backfill. If a readings request fails, run the action again with the same
   start date. The affected meter reuses completed 10-day windows in memory and retries the
-  failed window. Automatic refreshes update overlapping cached readings. Meters that finished
-  are fetched afresh. A different start date discards unfinished progress immediately, even
-  if the new request fails. Reloading or restarting also clears progress. For example:
+  failed window. Meters that finished are reused without another readings request. Automatic
+  refreshes update overlapping cached readings. A different start date discards unfinished
+  progress immediately, even if the new request fails. A successful retry, reload or restart
+  also clears progress. For example:
 
   ```yaml
   action: glow_statistics.reimport

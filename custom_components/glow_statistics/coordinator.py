@@ -229,6 +229,8 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             await self._store.async_save(stored)
             if self.streams and len(data.failed) == len(self.streams):
                 raise GlowConnectionError("; ".join(data.failed.values()))
+            if force_start is not None and not data.failed:
+                self._reimports.clear()
             return data
 
     async def _async_run_stream(
@@ -284,7 +286,6 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             job.cursor = end
             if end < now and self.request_pause:
                 await asyncio.sleep(self.request_pause)
-        del self._reimports[rid]
         return job.slots
 
     async def _async_sync_stream(
