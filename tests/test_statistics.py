@@ -432,6 +432,34 @@ async def test_live_during_blocked_history(hass, summer_data, config_entry, monk
     assert await hourly(hass, E_ID)
 
 
+async def test_live_usage_during_delayed_tariff(hass, fake_glow, freezer, config_entry, monkeypatch) -> None:
+    """A delayed tariff request must not hold up today's consumption."""
+    freezer.move_to("2026-07-15 21:45:00+00:00")
+    fake_glow.fill(ELEC, utc(2026, 7, 15, 19), utc(2026, 7, 15, 20), 0.25)
+    await setup_integration(hass, config_entry)
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed_tariff(resource_id):
+        waiting.set()
+        await release.wait()
+        return GlowTariff(unit_rate=30, standing_charge=40)
+
+    monkeypatch.setattr(fake_glow, "get_tariff", delayed_tariff)
+    tariff_refresh = asyncio.create_task(refresh_today(hass, key="unit_rate"))
+    try:
+        async with asyncio.timeout(10):
+            await waiting.wait()
+            fake_glow.fill(ELEC, utc(2026, 7, 15, 20), utc(2026, 7, 15, 21), 0.25)
+            await refresh_today(hass)
+            prefix = "sensor.glow_statistics_electricity_"
+            assert float(hass.states.get(prefix + "consumption_today").state) == 1.0
+            assert float(hass.states.get(prefix + "cost_today").state) == 0.745
+    finally:
+        release.set()
+        await tariff_refresh
+    assert float(hass.states.get(prefix + "cost_today").state) == 0.70
+
+
 async def test_live_unknown_and_zero(hass, fake_glow, freezer, config_entry) -> None:
     """No readings is unknown, while a measured zero includes the standing charge."""
     freezer.move_to("2026-07-15 00:15:00+00:00")
