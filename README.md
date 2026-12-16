@@ -136,6 +136,9 @@ meter's m³ by Glow. There is no m³ statistic. kWh is what UK suppliers bill.
   the start of the window. The running total continues from the last stored hour before the window.
   A reading that arrives three days late is added to its own hour, and every later hour's total
   moves up by the same amount. Hours before the window never change.
+* If one meter updates while another times out, the failed meter keeps its last known
+  reading timestamp. Its daily totals and prices may be stale for the rest of that UK day.
+  On a refresh after UK midnight they become unknown until that meter succeeds again.
 * If Home Assistant was off for longer than the window, the next refresh starts from the last
   stored hour.
 * Hours Glow has no data for yet are not written. The statistics end at the newest reading.
