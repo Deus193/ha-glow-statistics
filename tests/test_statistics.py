@@ -408,3 +408,14 @@ async def test_later_meter_retains_last_reading(hass, summer_data, config_entry,
     rate = hass.states.get("sensor.glow_statistics_gas_unit_rate")
     assert rate.state == ("unknown" if next_day else "0.06")
     assert changes(await hourly(hass, E_ID))[utc(2026, 7, 15, 9)] == 0.5
+
+    recovery_start = utc(2026, 7, 15, 23) if next_day else utc(2026, 7, 15, 9)
+    recovery_end = recovery_start + timedelta(minutes=30 if next_day else 60)
+    summer_data.fill(GAS, recovery_start, recovery_end, 1.0)
+    summer_data.failing_resources.clear()
+    await coordinator.async_refresh()
+    await settle(hass)
+    assert not coordinator.data.failed
+    assert hass.states.get(latest).state == recovery_end.isoformat()
+    assert float(hass.states.get(usage).state) == (1.0 if next_day else 22.0)
+    assert float(hass.states.get("sensor.glow_statistics_gas_unit_rate").state) == 0.06
