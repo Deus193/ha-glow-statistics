@@ -486,3 +486,21 @@ async def test_live_midnight_without_poll(hass, fake_glow, freezer, config_entry
     assert hass.states.get(prefix + "cost_today").state == "unavailable"
     await refresh_today(hass, key="unit_rate")
     assert hass.states.get(prefix + "cost_today").state == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("resource", "fuel", "stat_id"), [(ELEC, "electricity", E_COST), (GAS, "gas", G_COST)]
+)
+async def test_live_cost_precision(hass, fake_glow, freezer, config_entry, resource, fuel, stat_id) -> None:
+    """A later tariff refresh must price the original kWh, including fractions of a Wh."""
+    freezer.move_to("2026-07-15 01:15:00+00:00")
+    fake_glow.fill(resource, utc(2026, 7, 14, 23), utc(2026, 7, 15), 0.2502)
+    await setup_integration(hass, config_entry)
+    prefix = f"sensor.glow_statistics_{fuel}_"
+    assert float(hass.states.get(prefix + "consumption_today").state) == 0.5
+    recorded = uk_day_total(await hourly(hass, stat_id), date(2026, 7, 15))
+    assert float(hass.states.get(prefix + "cost_today").state) == recorded
+
+    fake_glow.tariffs[resource] = GlowTariff(unit_rate=30, standing_charge=40)
+    await refresh_today(hass, fuel, "unit_rate")
+    assert float(hass.states.get(prefix + "cost_today").state) == 0.55012

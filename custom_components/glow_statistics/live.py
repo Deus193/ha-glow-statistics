@@ -61,7 +61,7 @@ class LiveMeter:
                 if start <= t and t + timedelta(minutes=30) <= now and isfinite(v)
             }
         )
-        return day, round(sum(self.slots.values()), 3) if self.slots else None
+        return day, sum(self.slots.values()) if self.slots else None
 
     async def _tariff(self) -> tuple[date, Prices | None]:
         day = dt_util.now(TARIFF_TZ).date()

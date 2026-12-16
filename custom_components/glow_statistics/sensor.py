@@ -55,7 +55,7 @@ SENSORS: tuple[GlowSensorDescription, ...] = (
         state_class=SensorStateClass.TOTAL,
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         suggested_display_precision=2,
-        value_fn=lambda d: d.today_kwh,
+        value_fn=lambda d: round(d.today_kwh, 3) if d.today_kwh is not None else None,
         resets_daily=True,
     ),
     GlowSensorDescription(

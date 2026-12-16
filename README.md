@@ -35,6 +35,7 @@ long history import. Latest reading still follows the history import. Today's to
 half-hours seen since UK midnight. At UK midnight, totals and rates become unavailable until
 their first successful polls for the new day. Totals then stay unknown until a completed reading
 arrives and may be partial. A measured zero counts, including the daily standing charge for a priced meter.
+Daily cost uses the full reading precision even when the consumption sensor rounds to 0.001 kWh.
 Earlier slots omitted from a later response are kept for that UK day until reload or restart.
 
 For the Energy dashboard, use the `glow_statistics:` statistics, not the "today" sensors. The
