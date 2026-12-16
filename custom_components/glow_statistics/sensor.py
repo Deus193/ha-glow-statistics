@@ -18,9 +18,10 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.const import EntityCategory, UnitOfEnergy
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.event import async_track_utc_time_change
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
@@ -107,8 +108,10 @@ async def async_setup_entry(
     entry.async_on_unload(coordinator.async_add_listener(lambda: None))
     await coordinator.async_stored()
     entities = []
+    meters = []
     for stream in coordinator.streams:
         live = LiveMeter(coordinator, stream)
+        meters.append(live)
         entities.extend(
             GlowSensor(live, description)
             for description in SENSORS
@@ -119,6 +122,20 @@ async def async_setup_entry(
             entry.async_create_background_task(
                 hass, live.tariff.async_refresh(), f"{DOMAIN}_{stream.key}_tariff"
             )
+
+    @callback
+    def expire_daily_states(now: datetime) -> None:
+        """Re-evaluate the UK date even when a poll is still pending."""
+        if now.astimezone(TARIFF_TZ).hour == 0:
+            for meter in meters:
+                meter.usage.async_update_listeners()
+                if meter.stream.cost_id:
+                    meter.tariff.async_update_listeners()
+
+    # UK midnight is 23:00 UTC in summer and 00:00 UTC in winter.
+    entry.async_on_unload(
+        async_track_utc_time_change(hass, expire_daily_states, hour=[0, 23], minute=0, second=0)
+    )
     async_add_entities(entities)
 
 

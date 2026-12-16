@@ -17,7 +17,7 @@ from homeassistant.components.recorder.statistics import (
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.setup import async_setup_component
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
 )
@@ -460,3 +460,29 @@ async def test_live_rollover(hass, fake_glow, freezer, config_entry) -> None:
     await refresh_today(hass)
     assert hass.states.get(entity).state == "unknown"
     assert hass.states.get(entity).attributes["last_reset"] == "2026-07-15T23:00:00+00:00"
+
+
+@pytest.mark.parametrize("midnight", [utc(2026, 1, 16), utc(2026, 7, 15, 23)])
+async def test_live_midnight_without_poll(hass, fake_glow, freezer, config_entry, midnight) -> None:
+    """Expire published states at UK midnight even between polls."""
+    freezer.move_to(midnight - timedelta(minutes=2))
+    fake_glow.slots[ELEC][midnight - timedelta(hours=1)] = 0.25
+    await setup_integration(hass, config_entry)
+    prefix = "sensor.glow_statistics_electricity_"
+    latest = hass.states.get(prefix + "latest_reading").state
+    keys = ("consumption_today", "cost_today", "unit_rate", "standing_charge")
+    for key in keys:
+        assert float(hass.states.get(prefix + key).state) > 0
+
+    freezer.move_to(midnight + timedelta(seconds=1))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    for key in keys:
+        assert hass.states.get(prefix + key).state == "unavailable"
+    assert hass.states.get(prefix + "latest_reading").state == latest
+
+    await refresh_today(hass)
+    assert hass.states.get(prefix + "consumption_today").state == "unknown"
+    assert hass.states.get(prefix + "cost_today").state == "unavailable"
+    await refresh_today(hass, key="unit_rate")
+    assert hass.states.get(prefix + "cost_today").state == "unknown"

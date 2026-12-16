@@ -32,9 +32,10 @@ also adds a few sensors for cards and automations:
 
 Today's totals and current prices poll independently at the configured interval, even during a
 long history import. Latest reading still follows the history import. Today's totals use completed
-half-hours seen since UK midnight. They are unknown until the first reading arrives, and may be
-partial. A measured zero counts, including the daily standing charge for a priced meter. Earlier
-slots omitted from a later response are kept in memory for that UK day, until reload or restart.
+half-hours seen since UK midnight. At UK midnight, totals and rates become unavailable until
+their first successful polls for the new day. Totals then stay unknown until a completed reading
+arrives and may be partial. A measured zero counts, including the daily standing charge for a priced meter.
+Earlier slots omitted from a later response are kept for that UK day until reload or restart.
 
 For the Energy dashboard, use the `glow_statistics:` statistics, not the "today" sensors. The
 sensors only see readings that arrive before midnight, just like a "usage today" sensor.
