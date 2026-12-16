@@ -401,6 +401,7 @@ async def test_backfill_retries_only_failed_window(
     assert len(calls) == failed_call
     assert not await hourly(hass, E_ID)
     assert await hourly(hass, G_ID)
+    gas_calls = sum(rid == GAS for rid, _, _ in summer_data.reading_calls)
     freezer.move_to("2026-07-15 12:20:00+00:00")
     summer_data.fill(ELEC, utc(2026, 7, 15, 9), utc(2026, 7, 15, 12), 0.25)
     await config_entry.runtime_data.async_refresh()
@@ -414,6 +415,7 @@ async def test_backfill_retries_only_failed_window(
     assert rows[utc(2026, 7, 15, 11)] == pytest.approx(44 * 12 + 12 * 0.5)
     assert_monotonic(rows)
     assert not config_entry.runtime_data.data.failed
+    assert sum(rid == GAS for rid, _, _ in summer_data.reading_calls) == gas_calls + 1
     calls.clear()
     await config_entry.runtime_data.async_refresh()
     await settle(hass)
