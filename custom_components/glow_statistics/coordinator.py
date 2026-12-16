@@ -202,6 +202,10 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
     async def async_sync(self, force_start: datetime | None = None) -> GlowData:
         """Fetch and write all streams; ``force_start`` re-imports from that time."""
         async with self._sync_lock:
+            # A new manual range supersedes all pending meters, even if tariff or catchup fails.
+            if force_start is not None:
+                start = floor_hour(force_start)
+                self._reimports = {rid: job for rid, job in self._reimports.items() if job.start == start}
             stored = await self.async_stored()
             today = dt_util.now(TARIFF_TZ).date()
             data = GlowData(last_run=dt_util.utcnow())
