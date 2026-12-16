@@ -25,6 +25,7 @@ class LiveMeter:
         self.history = history
         self.stream = stream
         self.slots: dict[datetime, float] = {}
+        self._last_tariff: tuple[date, Prices] | None = None
         self.usage = DataUpdateCoordinator[tuple[date, float | None]](
             history.hass,
             _LOGGER,
@@ -76,5 +77,9 @@ class LiveMeter:
         except GlowError as err:
             raise UpdateFailed(str(err)) from err
         if tariff is None:
+            # A live change may not have reached the history import yet.
+            if self._last_tariff and self._last_tariff[0] == day:
+                return self._last_tariff
             return day, fallback
-        return day, Prices(tariff.standing_charge, tariff.unit_rate, "api")
+        self._last_tariff = day, Prices(tariff.standing_charge, tariff.unit_rate, "api")
+        return self._last_tariff

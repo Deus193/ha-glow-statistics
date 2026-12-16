@@ -504,3 +504,31 @@ async def test_live_cost_precision(hass, fake_glow, freezer, config_entry, resou
     fake_glow.tariffs[resource] = GlowTariff(unit_rate=30, standing_charge=40)
     await refresh_today(hass, fuel, "unit_rate")
     assert float(hass.states.get(prefix + "cost_today").state) == 0.55012
+
+
+async def test_live_tariff_recovery(hass, fake_glow, freezer, config_entry) -> None:
+    """A missing tariff must not undo a live change ahead of history."""
+    freezer.move_to("2026-07-15 22:45:00+00:00")
+    fake_glow.fill(ELEC, utc(2026, 7, 15, 21), utc(2026, 7, 15, 22), 0.25)
+    await setup_integration(hass, config_entry)
+    prefix = "sensor.glow_statistics_electricity_"
+    assert float(hass.states.get(prefix + "unit_rate").state) == 0.245
+
+    async def poll(tariff, expected_rate, expected_cost):
+        fake_glow.tariffs[ELEC] = tariff
+        freezer.tick(timedelta(minutes=1))  # Allow Home Assistant's refresh cooldown to expire.
+        async_fire_time_changed(hass)
+        await refresh_today(hass, key="unit_rate")
+        assert float(hass.states.get(prefix + "unit_rate").state) == expected_rate
+        assert float(hass.states.get(prefix + "cost_today").state) == expected_cost
+
+    await poll(GlowTariff(unit_rate=30, standing_charge=40), 0.30, 0.55)
+    await poll(None, 0.30, 0.55)
+    await poll(GlowTariff(unit_rate=32, standing_charge=45), 0.32, 0.61)
+
+    # On the next UK day only the recorded tariff remains eligible as a fallback.
+    freezer.move_to("2026-07-15 23:01:00+00:00")
+    async_fire_time_changed(hass)
+    fake_glow.tariffs[ELEC] = None
+    await refresh_today(hass, key="unit_rate")
+    assert float(hass.states.get(prefix + "unit_rate").state) == 0.245
