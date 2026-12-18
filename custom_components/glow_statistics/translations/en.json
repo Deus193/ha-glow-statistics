@@ -32,61 +32,14 @@
   "options": {
     "step": {
       "init": {
-        "title": "Glow Statistics options",
-        "description": "Tariff overrides (prices incl. VAT; days not covered use Glow's tariff):\n{overrides}",
-        "menu_options": {
-          "settings": "Refresh, look-back and the Glow page",
-          "add_override": "Add a tariff override",
-          "remove_override": "Remove tariff overrides"
-        }
-      },
-      "settings": {
-        "title": "Refresh, look-back and the Glow page",
+        "title": "Glow Statistics settings",
+        "description": "All the settings are on the Glow Statistics page: the refresh interval, look-back, tariff overrides, re-import and your Bright login.\n\n[Open the Glow Statistics page]({page_url})\n\nIf the page is hidden, turn it back on here first.",
         "data": {
-          "scan_interval": "Refresh interval",
-          "lookback_days": "Look-back window",
-          "backfill_days": "Backfill limit",
           "show_panel": "Show the Glow Statistics page in the sidebar"
         },
         "data_description": {
-          "scan_interval": "How often to fetch readings from Glow.",
-          "lookback_days": "Each refresh rewrites this many days, so readings that reach Glow late are added to the hour they belong to.",
-          "backfill_days": "How far back the first import (or one after deleting the statistics) looks. It stops earlier when Glow has no more data.",
-          "show_panel": "A page with yesterday's use and cost, the connection to Hildebrand Glow and these settings. It is shown to every user; only administrators can change settings on it."
+          "show_panel": "The page is shown to every user; only administrators can change settings on it."
         }
-      },
-      "add_override": {
-        "title": "Add a tariff override",
-        "description": "Prices including VAT, used for every UK day from the start date (to the end date, if set) instead of Glow's tariff. An override without an end date lasts until the next override of the same fuel starts. Changing overrides recalculates the whole cost history.",
-        "data": {
-          "fuel": "Fuel",
-          "start": "First day",
-          "end": "Last day (optional)",
-          "standing_charge": "Standing charge",
-          "unit_rate": "Unit rate"
-        }
-      },
-      "remove_override": {
-        "title": "Remove tariff overrides",
-        "data": {
-          "remove": "Overrides to remove"
-        }
-      }
-    },
-    "error": {
-      "end_before_start": "The last day is before the first day.",
-      "duplicate_start": "This fuel already has an override starting on that day; remove it first.",
-      "invalid_number": "Enter a number.",
-      "out_of_range": "This number is outside the allowed range.",
-      "invalid_date": "Enter a date.",
-      "invalid_fuel": "Choose electricity or gas."
-    }
-  },
-  "selector": {
-    "fuel": {
-      "options": {
-        "electricity": "Electricity",
-        "gas": "Gas"
       }
     }
   },

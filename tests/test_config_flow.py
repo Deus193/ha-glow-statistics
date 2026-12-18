@@ -1,4 +1,4 @@
-"""Config, re-auth and options flows."""
+"""Config, re-auth and options (Configure) flows."""
 
 from __future__ import annotations
 
@@ -86,52 +86,21 @@ async def test_reauth_other_account(
     assert result["reason"] == "wrong_account"
 
 
-async def _menu(hass: HomeAssistant, entry: MockConfigEntry, step: str):
-    result = await hass.config_entries.options.async_init(entry.entry_id)
-    assert result["type"] is FlowResultType.MENU
-    return await hass.config_entries.options.async_configure(result["flow_id"], {"next_step_id": step})
-
-
-async def test_options_settings(hass: HomeAssistant, config_entry: MockConfigEntry) -> None:
+async def test_configure_links_to_the_page(hass: HomeAssistant, config_entry: MockConfigEntry) -> None:
+    """Configure points to the page, where every setting is, and only switches the page."""
     config_entry.add_to_hass(hass)
-    result = await _menu(hass, config_entry, "settings")
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"],
-        {"scan_interval": 30, "lookback_days": 14, "backfill_days": 400, "show_panel": False},
+    hass.config_entries.async_update_entry(
+        config_entry, options={"scan_interval": 90, "tariff_overrides": [{"fuel": "gas"}]}
     )
+    result = await hass.config_entries.options.async_init(config_entry.entry_id)
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "init"
+    assert result["description_placeholders"] == {"page_url": "/glow-statistics"}
+    assert list(result["data_schema"].schema) == ["show_panel"]
+    result = await hass.config_entries.options.async_configure(result["flow_id"], {"show_panel": False})
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert config_entry.options == {
-        "scan_interval": 30,
-        "lookback_days": 14,
-        "backfill_days": 400,
+        "scan_interval": 90,
+        "tariff_overrides": [{"fuel": "gas"}],
         "show_panel": False,
     }
-
-
-async def test_options_overrides(hass: HomeAssistant, config_entry: MockConfigEntry) -> None:
-    config_entry.add_to_hass(hass)
-    result = await _menu(hass, config_entry, "add_override")
-    bad = {
-        "fuel": "gas",
-        "start": "2026-02-27",
-        "end": "2026-01-01",
-        "standing_charge": 25.35,
-        "unit_rate": 5.6868,
-    }
-    result = await hass.config_entries.options.async_configure(result["flow_id"], bad)
-    assert result["errors"] == {"end": "end_before_start"}
-    good = {k: v for k, v in bad.items() if k != "end"}
-    result = await hass.config_entries.options.async_configure(result["flow_id"], good)
-    assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert config_entry.options["tariff_overrides"] == [
-        {"fuel": "gas", "start": "2026-02-27", "end": None, "standing_charge": 25.35, "unit_rate": 5.6868}
-    ]
-
-    result = await _menu(hass, config_entry, "add_override")
-    result = await hass.config_entries.options.async_configure(result["flow_id"], good)
-    assert result["errors"] == {"start": "duplicate_start"}
-
-    result = await _menu(hass, config_entry, "remove_override")
-    result = await hass.config_entries.options.async_configure(result["flow_id"], {"remove": ["0"]})
-    assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert config_entry.options["tariff_overrides"] == []

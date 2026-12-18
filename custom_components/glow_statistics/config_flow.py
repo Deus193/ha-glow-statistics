@@ -1,4 +1,7 @@
-"""Config and options flows for Glow Statistics."""
+"""Config and options flows for Glow Statistics.
+
+Every setting is on the Glow Statistics page (``panel.py``); Configure links to it.
+"""
 
 from __future__ import annotations
 
@@ -17,14 +20,6 @@ from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
     BooleanSelector,
-    DateSelector,
-    NumberSelector,
-    NumberSelectorConfig,
-    NumberSelectorMode,
-    SelectOptionDict,
-    SelectSelector,
-    SelectSelectorConfig,
-    SelectSelectorMode,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
@@ -32,22 +27,13 @@ from homeassistant.helpers.selector import (
 
 from .api import GlowAuthError, GlowClient, GlowError
 from .const import (
-    BACKFILL_DAYS_RANGE,
-    CONF_BACKFILL_DAYS,
-    CONF_LOOKBACK_DAYS,
-    CONF_OVERRIDES,
-    CONF_SCAN_INTERVAL,
     CONF_SHOW_PANEL,
+    DEFAULT_SHOW_PANEL,
     DOMAIN,
     FUELS,
-    LOOKBACK_DAYS_RANGE,
     NAME,
-    PRICE_RANGE,
-    SCAN_INTERVAL_RANGE,
-    TARIFF_FUELS,
+    PANEL_URL_PATH,
 )
-from .settings import SettingsError, check_override, current_options, sorted_overrides
-from .tariffs import OV_END, OV_FUEL, OV_RATE, OV_STANDING, OV_START, TariffOverride
 
 CREDENTIALS_SCHEMA = vol.Schema(
     {
@@ -61,7 +47,7 @@ CREDENTIALS_SCHEMA = vol.Schema(
 )
 
 
-async def _validate(hass, username: str, password: str) -> tuple[str, dict[str, str]]:
+async def validate_login(hass, username: str, password: str) -> tuple[str, dict[str, str]]:
     """Log in and check the account has meters; returns (unique id, errors)."""
     client = GlowClient(async_get_clientsession(hass), username, password)
     try:
@@ -85,7 +71,7 @@ class GlowStatisticsConfigFlow(ConfigFlow, domain=DOMAIN):
         """Credentials step."""
         errors: dict[str, str] = {}
         if user_input is not None:
-            unique_id, errors = await _validate(
+            unique_id, errors = await validate_login(
                 self.hass, user_input[CONF_USERNAME], user_input[CONF_PASSWORD]
             )
             if not errors:
@@ -107,7 +93,7 @@ class GlowStatisticsConfigFlow(ConfigFlow, domain=DOMAIN):
         entry = self._get_reauth_entry()
         errors: dict[str, str] = {}
         if user_input is not None:
-            unique_id, errors = await _validate(
+            unique_id, errors = await validate_login(
                 self.hass, entry.data[CONF_USERNAME], user_input[CONF_PASSWORD]
             )
             if not errors:
@@ -136,110 +122,18 @@ class GlowStatisticsConfigFlow(ConfigFlow, domain=DOMAIN):
         return GlowStatisticsOptionsFlow()
 
 
-def _number(minimum: float, maximum: float, step: float | str, unit: str) -> NumberSelector:
-    return NumberSelector(
-        NumberSelectorConfig(
-            min=minimum, max=maximum, step=step, unit_of_measurement=unit, mode=NumberSelectorMode.BOX
-        )
-    )
-
-
 class GlowStatisticsOptionsFlow(OptionsFlowWithReload):
-    """Refresh interval, look-back window and tariff overrides."""
-
-    def _overrides(self) -> list[dict[str, Any]]:
-        return list(self.config_entry.options.get(CONF_OVERRIDES, []))
-
-    def _save(self, **changes: Any) -> ConfigFlowResult:
-        return self.async_create_entry(data={**self.config_entry.options, **changes})
+    """Configure: the settings live on the Glow Statistics page; here only its sidebar switch."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """Menu."""
-        menu = ["settings", "add_override"]
-        if self._overrides():
-            menu.append("remove_override")
-        return self.async_show_menu(
-            step_id="init",
-            menu_options=menu,
-            description_placeholders={
-                "overrides": "\n".join(
-                    f"- {TariffOverride.from_option(o).label()}" for o in self._overrides()
-                )
-                or "- none"
-            },
-        )
-
-    async def async_step_settings(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """Refresh interval, look-back, backfill limit and the sidebar page."""
+        """Link to the page, and the switch that brings a hidden page back."""
         if user_input is not None:
-            numbers = {k: int(v) for k, v in user_input.items() if k != CONF_SHOW_PANEL}
-            return self._save(**numbers, **{CONF_SHOW_PANEL: bool(user_input.get(CONF_SHOW_PANEL, True))})
-        options = current_options(self.config_entry.options)
-        schema = vol.Schema(
-            {
-                vol.Required(CONF_SCAN_INTERVAL, default=options[CONF_SCAN_INTERVAL]): _number(
-                    *SCAN_INTERVAL_RANGE, 1, "min"
-                ),
-                vol.Required(CONF_LOOKBACK_DAYS, default=options[CONF_LOOKBACK_DAYS]): _number(
-                    *LOOKBACK_DAYS_RANGE, 1, "d"
-                ),
-                vol.Required(CONF_BACKFILL_DAYS, default=options[CONF_BACKFILL_DAYS]): _number(
-                    *BACKFILL_DAYS_RANGE, 1, "d"
-                ),
-                vol.Required(CONF_SHOW_PANEL, default=options[CONF_SHOW_PANEL]): BooleanSelector(),
-            }
-        )
-        return self.async_show_form(step_id="settings", data_schema=schema)
-
-    async def async_step_add_override(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """Add dated prices for one fuel."""
-        errors: dict[str, str] = {}
-        if user_input is not None:
-            try:
-                override = check_override(user_input, self._overrides())
-            except SettingsError as err:
-                errors[err.field] = err.key
-            else:
-                return self._save(**{CONF_OVERRIDES: sorted_overrides([*self._overrides(), override])})
-        schema = vol.Schema(
-            {
-                vol.Required(OV_FUEL): SelectSelector(
-                    SelectSelectorConfig(
-                        options=list(TARIFF_FUELS),
-                        translation_key="fuel",
-                        mode=SelectSelectorMode.LIST,
-                    )
-                ),
-                vol.Required(OV_START): DateSelector(),
-                vol.Optional(OV_END): DateSelector(),
-                vol.Required(OV_STANDING): _number(*PRICE_RANGE, "any", "p/day"),
-                vol.Required(OV_RATE): _number(*PRICE_RANGE, "any", "p/kWh"),
-            }
-        )
+            return self.async_create_entry(
+                data={**self.config_entry.options, CONF_SHOW_PANEL: bool(user_input[CONF_SHOW_PANEL])}
+            )
+        shown = bool(self.config_entry.options.get(CONF_SHOW_PANEL, DEFAULT_SHOW_PANEL))
         return self.async_show_form(
-            step_id="add_override",
-            data_schema=self.add_suggested_values_to_schema(schema, user_input),
-            errors=errors,
+            step_id="init",
+            data_schema=vol.Schema({vol.Required(CONF_SHOW_PANEL, default=shown): BooleanSelector()}),
+            description_placeholders={"page_url": f"/{PANEL_URL_PATH}"},
         )
-
-    async def async_step_remove_override(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """Remove overrides."""
-        overrides = self._overrides()
-        if user_input is not None:
-            remove = {int(i) for i in user_input.get("remove", [])}
-            return self._save(**{CONF_OVERRIDES: [o for i, o in enumerate(overrides) if i not in remove]})
-        schema = vol.Schema(
-            {
-                vol.Optional("remove", default=[]): SelectSelector(
-                    SelectSelectorConfig(
-                        options=[
-                            SelectOptionDict(value=str(i), label=TariffOverride.from_option(o).label())
-                            for i, o in enumerate(overrides)
-                        ],
-                        multiple=True,
-                        mode=SelectSelectorMode.LIST,
-                    )
-                )
-            }
-        )
-        return self.async_show_form(step_id="remove_override", data_schema=schema)

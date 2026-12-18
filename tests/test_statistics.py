@@ -190,26 +190,20 @@ async def test_costs_with_overrides(recorder_mock, hass: HomeAssistant, summer_d
 async def test_override_change_rebuilds_cost_history(
     recorder_mock, hass: HomeAssistant, summer_data, config_entry
 ) -> None:
-    """Adding an override in the options flow recalculates all past costs."""
+    """Adding an override (on the page, which saves the options and reloads) recalculates past costs."""
     await setup_integration(hass, config_entry)
     energy_before = await hourly(hass, E_ID)
     assert uk_day_total(await hourly(hass, E_COST), date(2026, 6, 10)) == pytest.approx(3.44)
 
-    result = await hass.config_entries.options.async_init(config_entry.entry_id)
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {"next_step_id": "add_override"}
-    )
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"],
-        {
-            "fuel": "electricity",
-            "start": "2026-06-01",
-            "end": "2026-06-30",
-            "standing_charge": 40.446,
-            "unit_rate": 23.52,
-        },
-    )
-    assert result["type"] == "create_entry"
+    override = {
+        "fuel": "electricity",
+        "start": "2026-06-01",
+        "end": "2026-06-30",
+        "standing_charge": 40.446,
+        "unit_rate": 23.52,
+    }
+    hass.config_entries.async_update_entry(config_entry, options={"tariff_overrides": [override]})
+    assert await hass.config_entries.async_reload(config_entry.entry_id)
     await settle(hass)
 
     cost = await hourly(hass, E_COST)

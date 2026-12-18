@@ -26,12 +26,13 @@ CONF_LOOKBACK_DAYS: Final = "lookback_days"
 CONF_BACKFILL_DAYS: Final = "backfill_days"
 CONF_OVERRIDES: Final = "tariff_overrides"
 CONF_SHOW_PANEL: Final = "show_panel"
+PANEL_URL_PATH: Final = "glow-statistics"  # the page's address: /glow-statistics
 
 DEFAULT_SCAN_INTERVAL: Final = 60  # minutes
 DEFAULT_LOOKBACK_DAYS: Final = 10
 DEFAULT_BACKFILL_DAYS: Final = 1830  # about five years; the backfill stops earlier when data runs out
 DEFAULT_SHOW_PANEL: Final = True
-# Allowed ranges of the numeric options (inclusive), shared by the options flow and the page.
+# Allowed ranges of the numeric options (inclusive), checked by the Glow Statistics page.
 SCAN_INTERVAL_RANGE: Final = (30, 720)  # minutes
 LOOKBACK_DAYS_RANGE: Final = (1, 60)
 BACKFILL_DAYS_RANGE: Final = (10, 3660)

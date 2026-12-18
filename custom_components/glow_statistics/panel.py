@@ -3,12 +3,14 @@
 The page (``frontend/glow-panel.js``) is a small web component without dependencies. It has an
 Overview (yesterday's cost, a card per meter and the connection to Hildebrand Glow with its
 activity log) and,
-for administrators, Settings (the integration's options and a re-import). It gets its data over
-three websocket commands:
+for administrators, Settings: every setting of the integration (Configure only links here), a
+re-import and the Bright login. It gets its data over four websocket commands:
 
 * ``glow_statistics/overview``: the Overview (any user who can see the page);
-* ``glow_statistics/settings``: the options as they are (administrators);
-* ``glow_statistics/save_settings``: check and save the options, then reload (administrators).
+* ``glow_statistics/settings``: the options as they are, and the login's email (administrators);
+* ``glow_statistics/save_settings``: check and save the options, then reload (administrators);
+* ``glow_statistics/save_account``: check a new Bright login with Glow, save it, then reload
+  (administrators). A reload also ends Home Assistant's "log in again" prompt.
 
 The page layout and its "Connection to Hildebrand Glow" section follow the Overview and its
 "Link to Bright" section of david40i9's ha-glow-dcc integration (https://github.com/david40i9/ha-glow-dcc).
@@ -25,9 +27,11 @@ import voluptuous as vol
 from homeassistant.components import frontend, panel_custom, websocket_api
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant, callback
 
 from .activity import INFO
+from .config_flow import validate_login
 from .const import (
     BACKFILL_DAYS_RANGE,
     CONF_BACKFILL_DAYS,
@@ -38,6 +42,7 @@ from .const import (
     DOMAIN,
     LOOKBACK_DAYS_RANGE,
     NAME,
+    PANEL_URL_PATH,
     PRICE_RANGE,
     SCAN_INTERVAL_RANGE,
 )
@@ -47,7 +52,6 @@ from .settings import SettingsError, check_options, current_options
 
 _LOGGER = logging.getLogger(__name__)
 
-PANEL_URL_PATH = "glow-statistics"
 PANEL_ICON = "mdi:meter-electric-outline"
 WEBCOMPONENT = "glow-statistics-panel"
 STATIC_URL = f"/{DOMAIN}/glow-panel.js"
@@ -108,6 +112,7 @@ def ws_settings(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
         msg["id"],
         {
             "options": current_options(entry.options),
+            "username": entry.data.get(CONF_USERNAME),
             "loaded": entry.state is ConfigEntryState.LOADED,
             "limits": {
                 CONF_SCAN_INTERVAL: SCAN_INTERVAL_RANGE,
@@ -165,12 +170,63 @@ async def ws_save_settings(
     connection.send_result(msg["id"], {"options": options, "reloading": bool(changed)})
 
 
+LOGIN_ERRORS = {
+    "invalid_auth": "Bright didn't accept that email address and password.",
+    "cannot_connect": "Couldn't reach Glow to check the login. Try again in a minute.",
+    "no_meters": "That Bright account has no electricity or gas meters.",
+}
+WRONG_ACCOUNT = (
+    "That login is for a different Glow account, whose readings would be mixed into these "
+    "statistics. To switch accounts, delete Glow Statistics and add it again with the other login."
+)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/save_account",
+        vol.Required(CONF_USERNAME): vol.All(str, vol.Strip, vol.Length(min=1)),
+        vol.Required(CONF_PASSWORD): vol.All(str, vol.Length(min=1)),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_save_account(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Check a new Bright login with Glow, save it and reload. The password is never sent back."""
+    entry = _any_entry(hass)
+    if entry is None:
+        connection.send_error(msg["id"], websocket_api.ERR_NOT_FOUND, f"{NAME} is not set up.")
+        return
+    username, password = msg[CONF_USERNAME], msg[CONF_PASSWORD]
+    unique_id, errors = await validate_login(hass, username, password)
+    if errors:
+        code = errors["base"]
+        connection.send_error(msg["id"], code, LOGIN_ERRORS.get(code, code))
+        return
+    if entry.unique_id and unique_id != entry.unique_id:
+        connection.send_error(msg["id"], "wrong_account", WRONG_ACCOUNT)
+        return
+    if entry.state is ConfigEntryState.LOADED:
+        coordinator = entry.runtime_data
+        coordinator.activity.add(INFO, "Bright login changed on this page.")
+        await coordinator.activity.async_flush()
+    hass.config_entries.async_update_entry(
+        entry,
+        title=f"{NAME} ({username})",
+        data={**entry.data, CONF_USERNAME: username, CONF_PASSWORD: password},
+    )
+    hass.config_entries.async_schedule_reload(entry.entry_id)
+    connection.send_result(msg["id"], {"username": username, "reloading": True})
+
+
 @callback
 def async_register_websocket(hass: HomeAssistant) -> None:
     """Register the page's websocket commands (once, when the integration is set up)."""
     websocket_api.async_register_command(hass, ws_overview)
     websocket_api.async_register_command(hass, ws_settings)
     websocket_api.async_register_command(hass, ws_save_settings)
+    websocket_api.async_register_command(hass, ws_save_account)
 
 
 # --------------------------------------------------------------- sidebar

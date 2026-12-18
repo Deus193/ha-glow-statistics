@@ -8,6 +8,7 @@ import pytest
 from homeassistant.components import frontend
 from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.glow_statistics.api import GlowConsent, GlowTariff
@@ -440,3 +441,106 @@ def test_uk_time_formats() -> None:
     assert uk_time(datetime(2026, 7, 4, 13, tzinfo=UTC), now) == "14:00 on 4 Jul"
     assert uk_time(datetime(2025, 12, 31, 23, 30, tzinfo=UTC), now) == "23:30 on 31 Dec 2025"
     assert uk_date(datetime(2026, 3, 28, 23, 30, tzinfo=UTC)) == "28 Mar 2026"
+
+
+# -------------------------------------------------------------- Bright login
+
+
+async def login(hass: HomeAssistant, hass_ws_client, token=None, password="new-secret", username=None):
+    client = await (hass_ws_client(hass, token) if token else hass_ws_client(hass))
+    await client.send_json_auto_id(
+        {
+            "type": "glow_statistics/save_account",
+            "username": username or "me@example.com",
+            "password": password,
+        }
+    )
+    return await client.receive_json()
+
+
+async def test_settings_show_the_login_email(
+    hass: HomeAssistant, summer_data, config_entry, hass_ws_client
+) -> None:
+    await setup_integration(hass, config_entry)
+    client = await hass_ws_client(hass)
+    await client.send_json_auto_id({"type": "glow_statistics/settings"})
+    result = (await client.receive_json())["result"]
+    assert result["username"] == "me@example.com"
+    assert "password" not in str(result)
+
+
+async def test_login_is_saved_from_the_page(
+    hass: HomeAssistant, summer_data, config_entry, hass_ws_client
+) -> None:
+    """A checked login is saved, and Home Assistant's "log in again" prompt goes away."""
+    await setup_integration(hass, config_entry)
+    config_entry.async_start_reauth(hass)
+    await hass.async_block_till_done()
+    assert config_entry.async_get_active_flows(hass, {"reauth"})
+
+    response = await login(hass, hass_ws_client, username=" Me2@example.com ")
+    assert response["success"], response
+    assert response["result"] == {"username": "Me2@example.com", "reloading": True}
+    await settle(hass)
+    assert config_entry.data == {"username": "Me2@example.com", "password": "new-secret"}
+    assert config_entry.title == "Glow Statistics (Me2@example.com)"
+    assert config_entry.state is ConfigEntryState.LOADED
+    assert not list(config_entry.async_get_active_flows(hass, {"reauth"}))
+    assert "Bright login changed on this page." in messages(config_entry)
+
+
+async def test_login_fixes_a_failed_start(
+    hass: HomeAssistant, summer_data, config_entry, hass_ws_client
+) -> None:
+    summer_data.auth_error = True
+    config_entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    assert config_entry.state is ConfigEntryState.SETUP_ERROR
+    assert panel(hass) is not None  # the page is there to fix it
+
+    response = await login(hass, hass_ws_client)
+    assert response["error"]["code"] == "invalid_auth"
+    summer_data.auth_error = False
+    response = await login(hass, hass_ws_client)
+    assert response["success"], response
+    await settle(hass)
+    assert config_entry.state is ConfigEntryState.LOADED
+
+
+@pytest.mark.parametrize(
+    ("setup_fake", "code"),
+    [
+        (lambda fake: setattr(fake, "account_id", "ACC-2"), "wrong_account"),
+        (lambda fake: setattr(fake, "resources", []), "no_meters"),
+    ],
+)
+async def test_login_is_refused(
+    hass: HomeAssistant, summer_data, config_entry, hass_ws_client, setup_fake, code
+) -> None:
+    await setup_integration(hass, config_entry)
+    setup_fake(summer_data)
+    response = await login(hass, hass_ws_client)
+    assert response["error"]["code"] == code
+    assert config_entry.data == {"username": "me@example.com", "password": "secret"}
+
+
+async def test_login_needs_an_administrator(
+    hass: HomeAssistant, summer_data, config_entry, hass_ws_client, hass_read_only_access_token
+) -> None:
+    await setup_integration(hass, config_entry)
+    response = await login(hass, hass_ws_client, hass_read_only_access_token)
+    assert response["error"]["code"] == "unauthorized"
+    assert config_entry.data["password"] == "secret"
+
+
+async def test_devices_link_to_the_page(hass: HomeAssistant, summer_data, config_entry) -> None:
+    await setup_integration(hass, config_entry)
+    devices = dr.async_entries_for_config_entry(dr.async_get(hass), config_entry.entry_id)
+    assert devices
+    assert {d.configuration_url for d in devices} == {"homeassistant://glow-statistics"}
+    hass.config_entries.async_update_entry(config_entry, options={"show_panel": False})
+    assert await hass.config_entries.async_reload(config_entry.entry_id)
+    await settle(hass)
+    devices = dr.async_entries_for_config_entry(dr.async_get(hass), config_entry.entry_id)
+    assert {d.configuration_url for d in devices} == {None}

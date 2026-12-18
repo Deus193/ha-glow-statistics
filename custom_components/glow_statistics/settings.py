@@ -1,4 +1,4 @@
-"""The integration's options, checked the same way for the options flow and the Glow page."""
+"""The integration's options, as the Glow Statistics page checks and saves them."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ NUMBERS: dict[str, tuple[tuple[int, int], int, str]] = {
 class SettingsError(ValueError):
     """A setting that cannot be saved.
 
-    ``field`` names the option (or override field), ``key`` is the options flow's error key
+    ``field`` names the option (or override field), ``key`` is a short error code
     and the message is shown on the Glow page.
     """
 

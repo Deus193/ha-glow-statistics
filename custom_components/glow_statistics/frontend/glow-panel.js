@@ -2,8 +2,9 @@
  * The Glow Statistics page in Home Assistant's sidebar.
  *
  * Overview: yesterday's energy cost, a card per meter, and the connection to Hildebrand Glow
- * (the connection itself, the meters' freshness and an activity log). Settings, for administrators: the
- * integration's options, tariff overrides and a re-import.
+ * (the connection itself, the meters' freshness and an activity log). Settings, for administrators:
+ * every setting of the integration (its Configure dialog only links here), tariff overrides, a
+ * re-import and the Bright login.
  *
  * The Overview and its "Connection to Hildebrand Glow" section follow the Overview page and its
  * "Link to Bright" section of david40i9's ha-glow-dcc integration (https://github.com/david40i9/ha-glow-dcc). Thank you!
@@ -123,11 +124,6 @@ class Fmt {
   }
 }
 
-function navigate(path) {
-  history.pushState(null, "", path);
-  window.dispatchEvent(new CustomEvent("location-changed", { detail: { replace: false } }));
-}
-
 // -------------------------------------------------------------------- panel
 
 class GlowStatisticsPanel extends HTMLElement {
@@ -243,9 +239,9 @@ class GlowStatisticsPanel extends HTMLElement {
     const data = this._overview;
     if (!data.loaded) {
       this._signature = "";
-      this._message(this._notLoadedText(data), this._isAdmin ? el("button", {
-        type: "button", class: "secondary", onclick: () => navigate(`/config/integrations/integration/${DOMAIN}`),
-      }, "Open the integration") : null);
+      this._message(this._notLoadedText(data), this._isAdmin && data.state ? el("button", {
+        type: "button", class: "secondary", onclick: () => this._select("settings"),
+      }, "Open Settings") : null);
       return;
     }
     this._signature = this._entitySignature();
@@ -270,7 +266,9 @@ class GlowStatisticsPanel extends HTMLElement {
       case "setup_retry":
         return `Glow Statistics can't reach Glow right now${reason}. Home Assistant keeps trying by itself.`;
       case "setup_error":
-        return `Glow Statistics couldn't start${reason}. Check Settings → Devices & services.`;
+        return this._isAdmin
+          ? `Glow Statistics couldn't start${reason}. If Bright rejected the login, enter it again under Bright login in Settings.`
+          : `Glow Statistics couldn't start${reason}. An administrator can fix it in Settings on this page.`;
       case "not_loaded":
         return "Glow Statistics is restarting or turned off. This page updates by itself.";
       default:
@@ -516,12 +514,47 @@ class GlowStatisticsPanel extends HTMLElement {
     if (!s.loaded) {
       view.append(el("p", { class: "message" }, "Glow Statistics isn't running at the moment. You can still change its settings."));
     }
-    view.append(this._generalCard(s), this._overridesCard(s), this._reimportCard(s));
-    view.append(el("article", { class: "card" },
-      el("h3", {}, "Account"),
-      el("p", {}, "To use another Glow account or a new password, open the integration in Settings → Devices & services."),
-      el("button", { type: "button", class: "secondary", onclick: () => navigate(`/config/integrations/integration/${DOMAIN}`) }, "Open the integration")));
+    const cards = [this._generalCard(s), this._overridesCard(s), this._reimportCard(s)];
+    // When it isn't running, the login is the likeliest thing to fix.
+    if (s.loaded) cards.push(this._loginCard(s));
+    else cards.unshift(this._loginCard(s));
+    view.append(...cards);
     this._content(view);
+  }
+
+  _loginCard(s) {
+    const status = this._status("login");
+    const button = el("button", { type: "submit", class: "primary" }, "Save login");
+    const form = el("form", {
+      onsubmit: async (e) => {
+        e.preventDefault();
+        const username = form.querySelector("#login_email").value.trim();
+        const password = form.querySelector("#login_password").value;
+        button.disabled = true;
+        status.replaceChildren(chip("info", "Checking the login with Glow…"));
+        try {
+          const result = await this._hass.callWS({ type: `${DOMAIN}/save_account`, username, password });
+          this._settings.username = result.username;
+          this._flash = { card: "login", chip: chip("good", "Saved. Glow Statistics is restarting with the new login.") };
+          if (this._tab === "settings") this._renderSettings();
+          this._flash = null;
+        } catch (err) {
+          status.replaceChildren(chip("error", err && err.message ? err.message : String(err)));
+        } finally {
+          button.disabled = false;
+        }
+      },
+    },
+    el("div", { class: "fields" },
+      el("div", { class: "field" }, el("label", { for: "login_email" }, "Email address"),
+        el("input", { id: "login_email", type: "email", autocomplete: "username", required: true, value: s.username || "" })),
+      el("div", { class: "field" }, el("label", { for: "login_password" }, "Password"),
+        el("input", { id: "login_password", type: "password", autocomplete: "current-password", required: true }))),
+    el("div", { class: "actions" }, button, status));
+    return el("article", { class: "card", id: "login" },
+      el("h3", {}, "Bright login"),
+      el("p", { class: "sub" }, "The email address and password you use for the Bright app. Glow checks them before they are saved. The password stays in Home Assistant and is never shown here. To switch to a different Glow account, delete Glow Statistics and add it again."),
+      form);
   }
 
   _numberField(id, label, value, [min, max], unit, help) {

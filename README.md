@@ -76,7 +76,8 @@ folder, then restart Home Assistant.
 ## The Glow Statistics page
 
 The integration adds **Glow Statistics** to the sidebar. Every user can open it; only
-administrators see its Settings tab.
+administrators see its Settings tab, which holds all of the integration's settings. Each Glow
+device's page in Home Assistant links to it, and **Configure** on the integration does too.
 
 **Overview**
 
@@ -103,29 +104,28 @@ administrators see its Settings tab.
   *Glow's permission to read your gas meter ends on …* and *Settings changed on this page*. A line
   that repeats is counted instead of added again.
 
-**Settings** (administrators): the refresh interval, look-back window, backfill limit and whether
-the page is shown; tariff overrides (add and remove); and a re-import for a date range. These are
-the same settings as **Configure**, with the same checks. Saving restarts the integration, which
-takes a few seconds.
+**Settings** (administrators):
 
-To hide the page, untick *Show the Glow Statistics page* in Settings or Configure. Use Configure to
-bring it back.
-
-## Options
-
-**Settings → Devices & services → Glow Statistics → Configure** has three pages. Administrators
-can also change all of these on the page's Settings tab.
-
-* **Refresh, look-back and the Glow page**
+* *Checking Glow*:
   * *Refresh interval* (default 60 min). Glow receives DCC data a few times a day, so polling more
     often gains nothing.
   * *Look-back window* (default 10 days). Each refresh fetches and rewrites this many days.
   * *Backfill limit* (default 1830 days). The furthest back the first import looks.
-  * *Show the Glow Statistics page* in the sidebar (default on).
-* **Add a tariff override** (dated prices for one fuel, see below).
-* **Remove tariff overrides**.
+  * *Show this page in the sidebar* (default on).
+* *Tariff overrides*: dated prices for one fuel (see [Tariffs and cost](#tariffs-and-cost)), added
+  and removed here.
+* *Re-import*: fetch a date range again and rewrite its statistics.
+* *Bright login*: a new email address or password for the same Glow account. Glow checks it before
+  it is saved, and the password is never shown. If Glow rejects the saved password, Home Assistant
+  asks you to log in again; entering it here works too, even while the integration can't start.
+  To use a different Glow account, delete the integration and add it again.
 
-### Tariffs and cost
+Saving restarts the integration, which takes a few seconds.
+
+**Configure** (**Settings → Devices & services → Glow Statistics**) links to the page. It only has
+the *Show the Glow Statistics page in the sidebar* switch, so a hidden page can be brought back.
+
+## Tariffs and cost
 
 Costs are calculated per hour. Each UK day's standing charge goes in the first hour of that day,
 which is 00:00 GMT or 23:00 UTC in summer. Prices include VAT.
@@ -150,7 +150,7 @@ which is 00:00 GMT or 23:00 UTC in summer. Prices include VAT.
   fetches Glow's cost back to your first reading, about one request per 10 days per fuel, so a few
   years take a few minutes.
 
-#### Example
+### Example
 
 Gas was 31.28475p/day + 6.04695p/kWh until 26 Feb 2026, and 25.35p/day + 5.6868p/kWh from
 27 Feb 2026. Electricity was 40.446p/day + 23.52p/kWh until 3 Sep 2026, and Glow's tariff after that.
@@ -261,9 +261,9 @@ python3.14 -m venv .venv
 ```
 
 The tests use `pytest-homeassistant-custom-component` with a fake Glowmarkt API. They cover the
-config and options flows, backfill, late-data correction, Glow tariff and override costs, Energy
+config flow, Configure, backfill, late-data correction, Glow tariff and override costs, Energy
 dashboard validation, and the Glow Statistics page: its figures, activity log, meter permissions,
-settings (administrators only) and sidebar entry.
+settings and Bright login (administrators only), device links and sidebar entry.
 
 ## Credits
 

@@ -76,9 +76,6 @@ def test_fingerprint_changes_with_overrides() -> None:
     gas = overrides_for(GAS_OVERRIDES, "gas")
     assert fingerprint(gas) == fingerprint(list(reversed(gas)))
     assert fingerprint(gas) != fingerprint(gas[:1])
-    assert (
-        TariffOverride.from_option(ELEC_OVERRIDE).label().startswith("electricity: 2020-01-01 to 2026-09-03")
-    )
 
 
 def test_day_start_hours_across_clock_changes() -> None:

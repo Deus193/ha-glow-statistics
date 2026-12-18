@@ -1,4 +1,4 @@
-"""Tariffs: dated per-fuel overrides from the options flow, with Glow's tariff as fallback.
+"""Tariffs: dated per-fuel overrides set on the Glow Statistics page, with Glow's tariff as fallback.
 
 Glow's tariff endpoint only tells the rate in force when it is asked. On a split
 (time-of-use) tariff that changes during the day, so days priced from Glow use Glow's own
@@ -55,14 +55,6 @@ class TariffOverride:
             end=date.fromisoformat(end) if end else None,
             standing_charge=float(raw[OV_STANDING]),
             unit_rate=float(raw[OV_RATE]),
-        )
-
-    def label(self) -> str:
-        """Short description for the options flow."""
-        until = f" to {self.end.isoformat()}" if self.end else " onwards"
-        return (
-            f"{self.fuel}: {self.start.isoformat()}{until}, "
-            f"{self.standing_charge:g}p/day + {self.unit_rate:g}p/kWh"
         )
 
 
