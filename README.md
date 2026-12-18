@@ -30,6 +30,17 @@ also adds a few sensors for cards and automations:
 | `sensor.glow_statistics_<fuel>_standing_charge` | standing charge in use today (GBP/day) | `measurement` |
 | `sensor.glow_statistics_<fuel>_latest_reading` | end of the newest half-hour Glow has | timestamp (diagnostic) |
 
+Today's totals and current prices poll independently at the configured interval, even during a
+long history import. Latest reading still follows the history import. Today's totals use completed
+half-hours seen since UK midnight. At UK midnight, totals and rates become unavailable until
+their first successful polls for the new day. Totals then stay unknown until a completed reading
+arrives and may be partial. A measured zero counts, including the daily standing charge for a priced meter.
+Daily cost uses the full reading precision even when the consumption sensor rounds to 0.001 kWh.
+If Glow omits the tariff, live sensors keep the last rate and standing charge received that UK
+day until a new tariff arrives or the integration reloads. Without a live rate they use the
+stored tariff history when available. Dated overrides still take priority.
+Earlier slots omitted from a later response are kept for that UK day until reload or restart.
+
 For the Energy dashboard, use the `glow_statistics:` statistics, not the "today" sensors. The
 sensors only see readings that arrive before midnight, just like a "usage today" sensor.
 
@@ -140,8 +151,8 @@ meter's m³ by Glow. There is no m³ statistic. kWh is what UK suppliers bill.
   A reading that arrives three days late is added to its own hour, and every later hour's total
   moves up by the same amount. Hours before the window never change.
 * If one meter updates while another times out, the failed meter keeps its last known
-  reading timestamp. Its daily totals and prices may be stale for the rest of that UK day.
-  On a refresh after UK midnight they become unknown until that meter succeeds again.
+  reading timestamp until it succeeds again. Today's totals and prices are polled separately
+  (see above), so a failed history import does not hold them back.
 * If Home Assistant was off for longer than the window, the next refresh starts from the last
   stored hour.
 * Hours Glow has no data for yet are not written. The statistics end at the newest reading.
@@ -171,7 +182,9 @@ meter's m³ by Glow. There is no m³ statistic. kWh is what UK suppliers bill.
 The integration uses `https://api.glowmarkt.com/api/v0-1/` with the Bright app's public
 `applicationId`, following Glowmarkt's *API Description Individual User* (v1.7). The login token
 lasts 7 days and is reused. Requests are spaced out during a backfill. A normal refresh makes about
-three requests per fuel per hour.
+five requests per metered fuel at the default hourly interval (history, catchup, current-day
+readings and separate tariff lookups for history and live prices). A live tariff override skips
+one lookup.
 
 ## Troubleshooting
 
