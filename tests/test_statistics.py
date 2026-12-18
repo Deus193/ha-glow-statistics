@@ -22,7 +22,7 @@ from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
 )
 
-from custom_components.glow_statistics.api import GlowConnectionError
+from custom_components.glow_statistics.api import GlowClient, GlowConnectionError
 from custom_components.glow_statistics.const import DOMAIN, TARIFF_TZ
 
 from .conftest import ELEC, GAS, utc
@@ -580,3 +580,81 @@ async def test_manual_retry_after_refresh(
     deltas = changes(await hourly(hass, E_ID))
     assert deltas[older] == (1.5 if switch_dates else 1.0)
     assert deltas[recent] == 1.0
+
+
+@pytest.mark.parametrize("failed_call", [3, 8])
+async def test_backfill_retries_only_failed_window(
+    hass: HomeAssistant, summer_data, freezer, config_entry, monkeypatch, failed_call
+) -> None:
+    """Resume after data or empty windows, retaining the original scan boundaries."""
+    calls = []
+    read = summer_data.get_readings
+
+    async def interrupt(rid, start, end, pause=0):
+        if rid == ELEC:
+            calls.append((start, end))
+            if len(calls) == failed_call:
+                raise GlowConnectionError("window failed")
+        return await read(rid, start, end, pause)
+
+    monkeypatch.setattr(summer_data, "get_readings", interrupt)
+    await setup_integration(hass, config_entry)
+    assert len(calls) == failed_call
+    assert not await hourly(hass, E_ID)
+    assert await hourly(hass, G_ID)
+    gas_calls = sum(rid == GAS for rid, _, _ in summer_data.reading_calls)
+    freezer.move_to("2026-07-15 12:20:00+00:00")
+    summer_data.fill(ELEC, utc(2026, 7, 15, 9), utc(2026, 7, 15, 12), 0.25)
+    await config_entry.runtime_data.async_refresh()
+    await settle(hass)
+
+    assert calls[failed_call] == calls[failed_call - 1]
+    assert len(calls) == 10  # Eight windows, one retry and one catch-up.
+    assert calls[-1] == (utc(2026, 7, 15, 8), utc(2026, 7, 15, 12, 20))
+    rows = await hourly(hass, E_ID)
+    assert next(iter(rows)) == utc(2026, 6, 1)
+    assert rows[utc(2026, 7, 15, 11)] == pytest.approx(44 * 12 + 12 * 0.5)
+    assert_monotonic(rows)
+    assert not config_entry.runtime_data.data.failed
+    assert sum(rid == GAS for rid, _, _ in summer_data.reading_calls) == gas_calls + 1
+    calls.clear()
+    await config_entry.runtime_data.async_refresh()
+    await settle(hass)
+    assert calls == [(utc(2026, 7, 5, 12), utc(2026, 7, 15, 12, 20))]
+
+
+async def test_interrupted_backfill_catchup(hass, fake_glow, config_entry, freezer, monkeypatch) -> None:
+    """After a long interruption, retry only the failed forward request."""
+    freezer.move_to("2026-07-01 12:20:00+00:00")
+    fake_glow.fill(ELEC, utc(2026, 7, 1), utc(2026, 7, 1, 12), 0.25)
+    read = fake_glow.get_readings
+    starts = []
+    first = utc(2026, 7, 1, 11)
+    second = first + timedelta(days=10)
+
+    async def chunk(rid, start, inclusive_end):
+        if rid == ELEC:
+            starts.append(start)
+            if len(starts) == 2 or (start == second and starts.count(second) == 1):
+                raise GlowConnectionError("interrupted")
+        return await read(rid, start, inclusive_end + timedelta(seconds=1))
+
+    # Exercise the real client's ten-day subdivision with a synthetic transport.
+    monkeypatch.setattr(fake_glow, "_readings_chunk", chunk, raising=False)
+    monkeypatch.setattr(fake_glow, "get_readings", GlowClient.get_readings.__get__(fake_glow))
+    await setup_integration(hass, config_entry)
+    assert not await hourly(hass, E_ID)
+    freezer.move_to("2026-07-13 12:20:00+00:00")
+    fake_glow.fill(ELEC, utc(2026, 7, 1, 12), utc(2026, 7, 13, 12), 0.25)
+    coordinator = config_entry.runtime_data
+    await coordinator.async_refresh()
+    await settle(hass)
+    assert starts[-2:] == [first, second]
+    assert not await hourly(hass, E_ID)
+    before_retry = len(starts)
+    await coordinator.async_refresh()
+    await settle(hass)
+    assert starts[before_retry:] == [second]
+    rows = await hourly(hass, E_ID)
+    assert len(rows) == 300
+    assert set(changes(rows).values()) == {0.5}
