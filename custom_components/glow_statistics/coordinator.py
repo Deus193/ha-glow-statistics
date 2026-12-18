@@ -361,9 +361,7 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         #    (extended back to the last stored hour if Home Assistant was off for longer).
         if force_start is not None:
             fetch_start = floor_hour(force_start)
-            slots = await self._async_fetch_reimport(
-                stream.resource.resource_id, fetch_start, force_end, now
-            )
+            slots = await self._async_fetch_reimport(stream.resource.resource_id, fetch_start, force_end, now)
             # A manual repair during an interrupted scan takes precedence over older samples.
             if pending := self._backfills.get(stream.resource.resource_id):
                 covered_end = max(pending.started, pending.catchup_cursor or pending.started)

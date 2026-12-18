@@ -597,6 +597,28 @@ async def test_manual_retry_after_refresh(
     assert deltas[recent] == 1.0
 
 
+@pytest.mark.parametrize("same_end", [True, False])
+async def test_retry_bounded_reimport(
+    hass: HomeAssistant, summer_data, config_entry, monkeypatch, same_end
+) -> None:
+    """A retry reuses completed windows only when both the start and end dates match."""
+    await setup_integration(hass, config_entry)
+    calls = interrupt_second_request(summer_data, monkeypatch)
+    request = {"start_date": "2026-06-01", "end_date": "2026-06-30"}
+    with pytest.raises(HomeAssistantError, match="window failed"):
+        await hass.services.async_call(DOMAIN, "reimport", request, blocking=True)
+    await settle(hass)
+    assert len(calls) == 2
+    if not same_end:
+        request["end_date"] = "2026-06-20"
+    await hass.services.async_call(DOMAIN, "reimport", request, blocking=True)
+    await settle(hass)
+    assert calls[2][0] == (calls[1][0] if same_end else calls[0][0])
+    assert calls[-1][1] == (utc(2026, 6, 30, 23) if same_end else utc(2026, 6, 20, 23))
+    assert not config_entry.runtime_data.data.failed
+    assert not config_entry.runtime_data._reimports
+
+
 @pytest.mark.parametrize("failed_call", [3, 8])
 async def test_backfill_retries_only_failed_window(
     hass: HomeAssistant, summer_data, freezer, config_entry, monkeypatch, failed_call

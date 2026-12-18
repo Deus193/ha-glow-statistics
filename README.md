@@ -209,6 +209,18 @@ The tests use `pytest-homeassistant-custom-component` with a fake Glowmarkt API.
 config and options flows, backfill, late-data correction, Glow tariff and override costs, and
 Energy dashboard validation.
 
+## Credits
+
+Thanks to [@Deus193](https://github.com/Deus193) for the reliability improvements from their fork,
+[Deus193/ha-glow-statistics](https://github.com/Deus193/ha-glow-statistics):
+
+* Today's consumption, cost and price sensors poll on their own schedule, so a long history import
+  no longer holds them back, and they expire at UK midnight.
+* An interrupted first import retries only the window that failed instead of starting again.
+* A failed re-import can be run again and reuses the windows that already succeeded.
+* The re-import action takes an optional `end_date`.
+* A meter that fails while another succeeds keeps its latest reading time.
+
 ## Licence
 
 MIT
