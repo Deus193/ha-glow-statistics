@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -195,6 +195,16 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             stored = await self.async_stored()
             today = dt_util.now(TARIFF_TZ).date()
             data = GlowData(last_run=dt_util.utcnow())
+            # Publishing a finished meter replaces self.data. Carry the others forward until
+            # each succeeds, without attributing yesterday's readings to a new UK day.
+            if self.data:
+                same_day = self.data.last_run and self.data.last_run.astimezone(TARIFF_TZ).date() == today
+                for key, previous in self.data.streams.items():
+                    pending = replace(previous, rows_written=0, window_start=None)
+                    if not same_day:
+                        pending.today_kwh = pending.today_cost = None
+                        pending.prices = pending.api_tariff = None
+                    data.streams[key] = pending
             for stream in self.streams:
                 try:
                     data.streams[stream.key] = await self._async_run_stream(
@@ -206,8 +216,6 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
                     # Keep going with the other meters; this one is retried next refresh.
                     _LOGGER.warning("Could not update %s: %s", stream.energy_id, err)
                     data.failed[stream.key] = str(err)
-                    if self.data and stream.key in self.data.streams:
-                        data.streams[stream.key] = self.data.streams[stream.key]
                     continue
                 # Show finished meters straight away; a first run can take many minutes.
                 self.data = data

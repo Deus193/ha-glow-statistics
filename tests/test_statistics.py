@@ -378,3 +378,44 @@ async def test_all_meters_failing_fails_the_update(hass: HomeAssistant, summer_d
     summer_data.failing_resources.update({ELEC, GAS})
     await setup_integration(hass, config_entry)
     assert config_entry.runtime_data.last_update_success is False
+
+
+@pytest.mark.parametrize("next_day", [False, True])
+async def test_later_meter_retains_last_reading(hass, summer_data, config_entry, freezer, next_day) -> None:
+    """Publishing electricity must not erase gas if its subsequent request fails."""
+    await setup_integration(hass, config_entry)
+    coordinator = config_entry.runtime_data
+    latest = "sensor.glow_statistics_gas_latest_reading"
+    usage = "sensor.glow_statistics_gas_consumption_today"
+    before = hass.states.get(latest).state
+    assert before == "2026-07-15T09:00:00+00:00"
+    if next_day:
+        freezer.move_to("2026-07-15 23:45:00+00:00")
+    summer_data.failing_resources.add(GAS)
+    summer_data.fill(ELEC, utc(2026, 7, 15, 9), utc(2026, 7, 15, 10), 0.25)
+    seen = []
+    unsubscribe = coordinator.async_add_listener(lambda: seen.append(set(coordinator.data.streams)))
+    try:
+        await coordinator.async_refresh()
+        await settle(hass)
+    finally:
+        unsubscribe()
+    assert list(coordinator.data.failed) == ["gas"]
+    assert coordinator.data.streams["gas"].rows_written == 0
+    assert hass.states.get(latest).state == before
+    assert seen and all("gas" in snapshot for snapshot in seen)
+    assert hass.states.get(usage).state == ("unknown" if next_day else "20.0")
+    rate = hass.states.get("sensor.glow_statistics_gas_unit_rate")
+    assert rate.state == ("unknown" if next_day else "0.06")
+    assert changes(await hourly(hass, E_ID))[utc(2026, 7, 15, 9)] == 0.5
+
+    recovery_start = utc(2026, 7, 15, 23) if next_day else utc(2026, 7, 15, 9)
+    recovery_end = recovery_start + timedelta(minutes=30 if next_day else 60)
+    summer_data.fill(GAS, recovery_start, recovery_end, 1.0)
+    summer_data.failing_resources.clear()
+    await coordinator.async_refresh()
+    await settle(hass)
+    assert not coordinator.data.failed
+    assert hass.states.get(latest).state == recovery_end.isoformat()
+    assert float(hass.states.get(usage).state) == (1.0 if next_day else 22.0)
+    assert float(hass.states.get("sensor.glow_statistics_gas_unit_rate").state) == 0.06
