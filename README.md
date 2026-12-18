@@ -147,7 +147,12 @@ meter's m³ by Glow. There is no m³ statistic. kWh is what UK suppliers bill.
   or to extend the backfill. Optionally set `end_date` to the last UK day to fetch (inclusive;
   no later than today). Later hourly consumption and costs are retained while their running
   totals reflect earlier corrections. Changing tariff overrides still triggers a full cost
-  recalculation. Omit the end date to fetch up to now:
+  recalculation. Omit the end date to fetch up to now. If a readings request fails, run the
+  action again with the same dates. The affected meter reuses completed 10-day windows in memory
+  and retries the failed window. Meters that finished are reused without another readings request.
+  Automatic refreshes update overlapping cached readings. Different dates discard unfinished
+  progress immediately, even if the new request fails. A successful retry, reload or restart
+  also clears progress. For example:
 
   ```yaml
   action: glow_statistics.reimport

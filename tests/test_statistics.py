@@ -15,13 +15,14 @@ from homeassistant.components.recorder.statistics import (
 )
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
 )
 
+from custom_components.glow_statistics.api import GlowConnectionError
 from custom_components.glow_statistics.const import DOMAIN, TARIFF_TZ
 
 from .conftest import ELEC, GAS, utc
@@ -498,3 +499,84 @@ async def test_later_meter_retains_last_reading(hass, summer_data, config_entry,
     assert hass.states.get(latest).state == recovery_end.isoformat()
     assert float(hass.states.get(usage).state) == (1.0 if next_day else 22.0)
     assert float(hass.states.get("sensor.glow_statistics_gas_unit_rate").state) == 0.06
+
+
+def interrupt_second_request(summer_data, monkeypatch):
+    """Fail the second electricity window once and record all electricity requests."""
+    calls = []
+    read = summer_data.get_readings
+
+    async def interrupt(rid, start, end, pause=0):
+        if rid == ELEC:
+            calls.append((start, end))
+            if len(calls) == 2:
+                raise GlowConnectionError("window failed")
+        return await read(rid, start, end, pause)
+
+    monkeypatch.setattr(summer_data, "get_readings", interrupt)
+    return calls
+
+
+@pytest.mark.parametrize("change_start", [False, True])
+async def test_retry_manual_reimport(
+    hass: HomeAssistant, summer_data, config_entry, monkeypatch, change_start
+) -> None:
+    """A retry reuses successful windows only for the same meter and start date."""
+    await setup_integration(hass, config_entry)
+    calls = interrupt_second_request(summer_data, monkeypatch)
+    first = utc(2026, 6, 2, 12)
+    summer_data.slots[ELEC][first] = 0.75
+    data = {"start_date": "2026-06-01"}
+    with pytest.raises(HomeAssistantError, match="window failed"):
+        await hass.services.async_call(DOMAIN, "reimport", data, blocking=True)
+    await settle(hass)
+    assert changes(await hourly(hass, E_ID))[first] == 0.5
+    assert len(calls) == 2
+    gas_calls = sum(rid == GAS for rid, _, _ in summer_data.reading_calls)
+    if change_start:
+        data["start_date"] = "2026-06-12"
+    await hass.services.async_call(DOMAIN, "reimport", data, blocking=True)
+    await settle(hass)
+    assert calls[2][0] == (utc(2026, 6, 11, 23) if change_start else calls[1][0])
+    new_gas_calls = sum(rid == GAS for rid, _, _ in summer_data.reading_calls)
+    assert (new_gas_calls > gas_calls) is change_start
+    assert changes(await hourly(hass, E_ID))[first] == (0.5 if change_start else 1.0)
+    assert changes(await hourly(hass, G_ID))[first] == 2.0
+    assert not config_entry.runtime_data.data.failed
+    assert not config_entry.runtime_data._reimports
+
+
+@pytest.mark.parametrize("switch_dates", [False, True])
+async def test_manual_retry_after_refresh(
+    hass: HomeAssistant, summer_data, config_entry, monkeypatch, switch_dates
+) -> None:
+    """A refresh corrects overlapping slots. A different request invalidates all earlier progress."""
+    await setup_integration(hass, config_entry)
+    calls = interrupt_second_request(summer_data, monkeypatch)
+    request = {"start_date": "2026-07-01"}
+    older, recent = utc(2026, 7, 2, 12), utc(2026, 7, 8, 12)
+    summer_data.slots[ELEC][older] = 0.75
+    with pytest.raises(HomeAssistantError, match="window failed"):
+        await hass.services.async_call(DOMAIN, "reimport", request, blocking=True)
+    await settle(hass)
+
+    # Only the second correction falls inside the automatic ten-day look-back.
+    summer_data.slots[ELEC][older] = 1.25
+    summer_data.slots[ELEC][recent] = 0.75
+    await config_entry.runtime_data.async_refresh()
+    await settle(hass)
+    assert changes(await hourly(hass, E_ID))[recent] == 1.0
+    if switch_dates:
+        # Fail before any readings request can replace the previous job.
+        summer_data.connection_error = True
+        with pytest.raises(HomeAssistantError, match="down"):
+            await hass.services.async_call(DOMAIN, "reimport", {"start_date": "2026-07-03"}, blocking=True)
+        summer_data.connection_error = False
+
+    retry = len(calls)
+    await hass.services.async_call(DOMAIN, "reimport", request, blocking=True)
+    await settle(hass)
+    assert calls[retry][0] == (calls[0][0] if switch_dates else calls[1][0])
+    deltas = changes(await hourly(hass, E_ID))
+    assert deltas[older] == (1.5 if switch_dates else 1.0)
+    assert deltas[recent] == 1.0

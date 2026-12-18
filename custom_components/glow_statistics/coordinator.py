@@ -85,6 +85,16 @@ class Stream:
 
 
 @dataclass(slots=True)
+class ReimportProgress:
+    """Completed windows of an interrupted manual request for one meter."""
+
+    start: datetime
+    cursor: datetime
+    end: datetime | None = None  # exclusive end of the requested range; None means up to now
+    slots: dict[datetime, float] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
 class StreamData:
     """What the sensors and diagnostics show for one stream after a run."""
 
@@ -146,6 +156,7 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         self._stored: dict[str, Any] | None = None
         self._sync_lock = asyncio.Lock()
         self.request_pause = REQUEST_PAUSE
+        self._reimports: dict[str, ReimportProgress] = {}
 
     # ---------------------------------------------------------------- helpers
 
@@ -194,6 +205,14 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
     ) -> GlowData:
         """Fetch and write all streams; optionally limit the re-import fetch range."""
         async with self._sync_lock:
+            # A new manual range supersedes all pending meters, even if tariff or catchup fails.
+            if force_start is not None:
+                start = floor_hour(force_start)
+                self._reimports = {
+                    rid: job
+                    for rid, job in self._reimports.items()
+                    if job.start == start and job.end == force_end
+                }
             stored = await self.async_stored()
             today = dt_util.now(TARIFF_TZ).date()
             previous_data = self.data
@@ -234,6 +253,8 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             await self._store.async_save(stored)
             if self.streams and len(data.failed) == len(self.streams):
                 raise GlowConnectionError("; ".join(data.failed.values()))
+            if force_start is not None and not data.failed:
+                self._reimports.clear()
             return data
 
     async def _async_run_stream(
@@ -283,6 +304,22 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         )
         return slots
 
+    async def _async_fetch_reimport(
+        self, rid: str, start: datetime, end: datetime | None, now: datetime
+    ) -> dict[datetime, float]:
+        """Resume the same date range after a failed request, keeping at most one job per meter."""
+        fetch_end = min(now, end) if end is not None else now
+        job = self._reimports.get(rid)
+        if job is None or job.start != start or job.end != end or job.cursor > fetch_end:
+            job = self._reimports[rid] = ReimportProgress(start, start, end)
+        while job.cursor < fetch_end:
+            window_end = min(job.cursor + MAX_PT30M_SPAN, fetch_end)
+            job.slots.update(await self.client.get_readings(rid, job.cursor, window_end))
+            job.cursor = window_end
+            if window_end < fetch_end and self.request_pause:
+                await asyncio.sleep(self.request_pause)
+        return job.slots
+
     async def _async_sync_stream(
         self,
         stream: Stream,
@@ -299,9 +336,8 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         #    (extended back to the last stored hour if Home Assistant was off for longer).
         if force_start is not None:
             fetch_start = floor_hour(force_start)
-            fetch_end = min(now, force_end) if force_end is not None else now
-            slots = await self.client.get_readings(
-                stream.resource.resource_id, fetch_start, fetch_end, pause=self.request_pause
+            slots = await self._async_fetch_reimport(
+                stream.resource.resource_id, fetch_start, force_end, now
             )
         elif last is None:
             slots = await self._async_fetch_backfill(stream, now)
@@ -310,6 +346,11 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             fetch_start = floor_hour(min(now - self.lookback, last[0]))
             slots = await self.client.get_readings(
                 stream.resource.resource_id, fetch_start, now, pause=self.request_pause
+            )
+        # Keep intervening refreshes from being overwritten by an older cached value.
+        if pending := self._reimports.get(stream.resource.resource_id):
+            pending.slots.update(
+                {t: value for t, value in slots.items() if pending.start <= t < pending.cursor}
             )
         api_hours = hourly_from_slots(slots)
         if slots:
