@@ -1,6 +1,7 @@
 {
   "domain": "glow_statistics",
   "name": "Glow Statistics - Hildebrand for Energy Dashboard",
+  "after_dependencies": ["frontend", "http", "panel_custom", "websocket_api"],
   "codeowners": ["@pietrouk"],
   "config_flow": true,
   "dependencies": ["recorder"],
@@ -11,5 +12,5 @@
   "loggers": ["custom_components.glow_statistics"],
   "requirements": [],
   "single_config_entry": true,
-  "version": "0.1.2"
+  "version": "1.0.0"
 }

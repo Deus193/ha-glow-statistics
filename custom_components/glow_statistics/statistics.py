@@ -27,6 +27,9 @@ EPOCH = datetime(2000, 1, 1, tzinfo=UTC)
 CURRENCY = "GBP"  # Glow serves UK meters only
 
 
+HALF_HOUR = timedelta(minutes=30)
+
+
 def floor_hour(when: datetime) -> datetime:
     """Start of the UTC hour."""
     return when.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
@@ -39,6 +42,17 @@ def hourly_from_slots(slots: Mapping[datetime, float]) -> dict[datetime, float]:
         hour = floor_hour(slot)
         hours[hour] = hours.get(hour, 0.0) + max(value, 0.0)
     return dict(sorted(hours.items()))
+
+
+def glow_or_rate(kwh: float, glow_pence: float | None, unit_rate: float) -> float:
+    """Pence for some usage: Glow's own cost when it has worked one out, else kWh x unit rate.
+
+    Glow's cost follows split (time-of-use) tariffs, which one unit rate a day cannot. A cost
+    Glow hasn't worked out yet is missing, or 0 although there was usage.
+    """
+    if glow_pence is not None and (glow_pence != 0 or kwh <= 0):
+        return glow_pence
+    return kwh * unit_rate
 
 
 def energy_metadata(statistic_id: str, name: str) -> StatisticMetaData:
@@ -81,17 +95,43 @@ def day_start_hours(start: datetime, end: datetime) -> set[datetime]:
 
 
 def hourly_costs(
-    kwh: Mapping[datetime, float], start: datetime, end: datetime, resolver: TariffResolver
+    kwh: Mapping[datetime, float],
+    start: datetime,
+    end: datetime,
+    resolver: TariffResolver,
+    glow_pence: Mapping[datetime, float] | None = None,
+    kwh_slots: Mapping[datetime, float] | None = None,
 ) -> dict[datetime, float]:
-    """Cost in GBP of every hour in [start, end]: kWh x unit rate, plus the day's standing charge."""
+    """Cost in GBP of every hour in [start, end], plus the day's standing charge in its first hour.
+
+    Days with an override: kWh x its unit rate. Days priced from Glow: Glow's half-hourly cost
+    (``glow_pence``) where it has one, else kWh x Glow's recorded unit rate. Each half hour is
+    priced on its own where its reading is in ``kwh_slots``, else the hour as a whole.
+    """
     midnights = day_start_hours(start, end)
+    glow_hours: dict[datetime, float] = {}
+    for slot, pence in (glow_pence or {}).items():
+        glow_hours[floor_hour(slot)] = glow_hours.get(floor_hour(slot), 0.0) + pence
     out: dict[datetime, float] = {}
     hour = start
     while hour <= end:
         prices = resolver.for_day(hour.astimezone(TARIFF_TZ).date())
         value = 0.0
         if prices is not None:
-            value = kwh.get(hour, 0.0) * prices.unit_rate / 100
+            used = kwh.get(hour, 0.0)
+            halves = (hour, hour + HALF_HOUR)
+            if prices.source == "override" or glow_pence is None:
+                value = used * prices.unit_rate / 100
+            elif kwh_slots is not None and any(h in kwh_slots for h in halves):
+                value = (
+                    sum(
+                        glow_or_rate(max(kwh_slots.get(h, 0.0), 0.0), glow_pence.get(h), prices.unit_rate)
+                        for h in halves
+                    )
+                    / 100
+                )
+            else:
+                value = glow_or_rate(used, glow_hours.get(hour), prices.unit_rate) / 100
             if hour in midnights:
                 value += prices.standing_charge / 100
         out[hour] = value

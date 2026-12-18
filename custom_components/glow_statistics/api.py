@@ -12,6 +12,9 @@ Individual User" document (v1.7) and the pyglowmarkt library:
 * ``GET resource/{id}/tariff`` returns ``{"data": [{"currentRates": {"rate", "standingCharge"}}]}``
   in pence (incl. VAT).
 * ``GET resource/{id}/catchup`` asks Glow to fetch outstanding data from the DCC.
+* ``GET user/verification/status`` returns ``{"meterPointVerification": [{"mpxnKey", "isVerified",
+  "isValidUntil", ...}]}``: until when Glow may read each meter point (MPAN for electricity,
+  MPRN for gas). The meter point numbers in it are never kept.
 """
 
 from __future__ import annotations
@@ -67,6 +70,40 @@ class GlowTariff:
     standing_charge: float  # p/day
 
 
+@dataclass(frozen=True, slots=True)
+class GlowConsent:
+    """Glow's permission to read one meter point (the number itself is left out)."""
+
+    kind: str  # "mpan" (electricity) or "mprn" (gas)
+    verified: bool
+    valid_until: datetime | None
+
+
+def parse_consents(payload: Any) -> list[GlowConsent]:
+    """The meter point permissions in a ``user/verification/status`` response."""
+    items = payload.get("meterPointVerification") if isinstance(payload, dict) else None
+    consents: list[GlowConsent] = []
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        until = None
+        if isinstance(raw := item.get("isValidUntil"), str):
+            try:
+                until = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            except ValueError:
+                until = None
+            if until is not None and until.tzinfo is None:
+                until = until.replace(tzinfo=UTC)
+        consents.append(
+            GlowConsent(
+                kind=str(item.get("mpxnKey") or "").lower(),
+                verified=bool(item.get("isVerified")),
+                valid_until=until.astimezone(UTC) if until else None,
+            )
+        )
+    return consents
+
+
 def _api_time(when: datetime) -> str:
     """Naive UTC ISO time as the API expects (used together with offset=0)."""
     return when.astimezone(UTC).replace(tzinfo=None, microsecond=0).isoformat()
@@ -109,6 +146,13 @@ class GlowClient:
         self._lock = asyncio.Lock()
         # Pauses before retrying a failed GET (timeouts, HTTP 5xx; four times as long for 429).
         self.retry_delays: tuple[float, ...] = (5, 20, 60)
+
+    @property
+    def token_expires(self) -> datetime | None:
+        """When the current login token runs out (it is renewed an hour before)."""
+        if self._token is None or not self._token_exp:
+            return None
+        return datetime.fromtimestamp(self._token_exp, UTC)
 
     async def authenticate(self) -> None:
         """Log in and keep the token."""
@@ -234,6 +278,10 @@ class GlowClient:
         except GlowError as err:
             _LOGGER.debug("No tariff for %s: %s", resource_id, err)
             return None
+
+    async def get_consents(self) -> list[GlowConsent]:
+        """Until when Glow may read each meter point of the account."""
+        return parse_consents(await self._get("user/verification/status"))
 
     async def get_readings(
         self, resource_id: str, start: datetime, end: datetime, pause: float = 0

@@ -25,15 +25,23 @@ CONF_SCAN_INTERVAL: Final = "scan_interval"
 CONF_LOOKBACK_DAYS: Final = "lookback_days"
 CONF_BACKFILL_DAYS: Final = "backfill_days"
 CONF_OVERRIDES: Final = "tariff_overrides"
+CONF_SHOW_PANEL: Final = "show_panel"
 
 DEFAULT_SCAN_INTERVAL: Final = 60  # minutes
 DEFAULT_LOOKBACK_DAYS: Final = 10
 DEFAULT_BACKFILL_DAYS: Final = 1830  # about five years; the backfill stops earlier when data runs out
+DEFAULT_SHOW_PANEL: Final = True
+# Allowed ranges of the numeric options (inclusive), shared by the options flow and the page.
+SCAN_INTERVAL_RANGE: Final = (30, 720)  # minutes
+LOOKBACK_DAYS_RANGE: Final = (1, 60)
+BACKFILL_DAYS_RANGE: Final = (10, 3660)
+PRICE_RANGE: Final = (0, 1000)  # pence, for tariff overrides
 # A backfill stops after this many consecutive empty 10-day windows once data has been seen.
 BACKFILL_EMPTY_WINDOWS: Final = 3
 
 SERVICE_REIMPORT: Final = "reimport"
 ATTR_START_DATE: Final = "start_date"
+ATTR_END_DATE: Final = "end_date"
 
 
 @dataclass(frozen=True, slots=True)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import date
 from typing import Any
 
 import voluptuous as vol
@@ -17,6 +16,7 @@ from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
+    BooleanSelector,
     DateSelector,
     NumberSelector,
     NumberSelectorConfig,
@@ -32,18 +32,21 @@ from homeassistant.helpers.selector import (
 
 from .api import GlowAuthError, GlowClient, GlowError
 from .const import (
+    BACKFILL_DAYS_RANGE,
     CONF_BACKFILL_DAYS,
     CONF_LOOKBACK_DAYS,
     CONF_OVERRIDES,
     CONF_SCAN_INTERVAL,
-    DEFAULT_BACKFILL_DAYS,
-    DEFAULT_LOOKBACK_DAYS,
-    DEFAULT_SCAN_INTERVAL,
+    CONF_SHOW_PANEL,
     DOMAIN,
     FUELS,
+    LOOKBACK_DAYS_RANGE,
     NAME,
+    PRICE_RANGE,
+    SCAN_INTERVAL_RANGE,
     TARIFF_FUELS,
 )
+from .settings import SettingsError, check_override, current_options, sorted_overrides
 from .tariffs import OV_END, OV_FUEL, OV_RATE, OV_STANDING, OV_START, TariffOverride
 
 CREDENTIALS_SCHEMA = vol.Schema(
@@ -167,21 +170,23 @@ class GlowStatisticsOptionsFlow(OptionsFlowWithReload):
         )
 
     async def async_step_settings(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """Refresh interval, look-back and backfill limit."""
+        """Refresh interval, look-back, backfill limit and the sidebar page."""
         if user_input is not None:
-            return self._save(**{k: int(v) for k, v in user_input.items()})
-        options = self.config_entry.options
+            numbers = {k: int(v) for k, v in user_input.items() if k != CONF_SHOW_PANEL}
+            return self._save(**numbers, **{CONF_SHOW_PANEL: bool(user_input.get(CONF_SHOW_PANEL, True))})
+        options = current_options(self.config_entry.options)
         schema = vol.Schema(
             {
-                vol.Required(
-                    CONF_SCAN_INTERVAL, default=options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
-                ): _number(30, 720, 1, "min"),
-                vol.Required(
-                    CONF_LOOKBACK_DAYS, default=options.get(CONF_LOOKBACK_DAYS, DEFAULT_LOOKBACK_DAYS)
-                ): _number(1, 60, 1, "d"),
-                vol.Required(
-                    CONF_BACKFILL_DAYS, default=options.get(CONF_BACKFILL_DAYS, DEFAULT_BACKFILL_DAYS)
-                ): _number(10, 3660, 1, "d"),
+                vol.Required(CONF_SCAN_INTERVAL, default=options[CONF_SCAN_INTERVAL]): _number(
+                    *SCAN_INTERVAL_RANGE, 1, "min"
+                ),
+                vol.Required(CONF_LOOKBACK_DAYS, default=options[CONF_LOOKBACK_DAYS]): _number(
+                    *LOOKBACK_DAYS_RANGE, 1, "d"
+                ),
+                vol.Required(CONF_BACKFILL_DAYS, default=options[CONF_BACKFILL_DAYS]): _number(
+                    *BACKFILL_DAYS_RANGE, 1, "d"
+                ),
+                vol.Required(CONF_SHOW_PANEL, default=options[CONF_SHOW_PANEL]): BooleanSelector(),
             }
         )
         return self.async_show_form(step_id="settings", data_schema=schema)
@@ -190,25 +195,12 @@ class GlowStatisticsOptionsFlow(OptionsFlowWithReload):
         """Add dated prices for one fuel."""
         errors: dict[str, str] = {}
         if user_input is not None:
-            start = date.fromisoformat(user_input[OV_START])
-            end = user_input.get(OV_END)
-            if end and date.fromisoformat(end) < start:
-                errors[OV_END] = "end_before_start"
-            elif any(
-                o[OV_FUEL] == user_input[OV_FUEL] and o[OV_START] == user_input[OV_START]
-                for o in self._overrides()
-            ):
-                errors[OV_START] = "duplicate_start"
+            try:
+                override = check_override(user_input, self._overrides())
+            except SettingsError as err:
+                errors[err.field] = err.key
             else:
-                override = {
-                    OV_FUEL: user_input[OV_FUEL],
-                    OV_START: start.isoformat(),
-                    OV_END: end or None,
-                    OV_STANDING: float(user_input[OV_STANDING]),
-                    OV_RATE: float(user_input[OV_RATE]),
-                }
-                overrides = sorted([*self._overrides(), override], key=lambda o: (o[OV_FUEL], o[OV_START]))
-                return self._save(**{CONF_OVERRIDES: overrides})
+                return self._save(**{CONF_OVERRIDES: sorted_overrides([*self._overrides(), override])})
         schema = vol.Schema(
             {
                 vol.Required(OV_FUEL): SelectSelector(
@@ -220,8 +212,8 @@ class GlowStatisticsOptionsFlow(OptionsFlowWithReload):
                 ),
                 vol.Required(OV_START): DateSelector(),
                 vol.Optional(OV_END): DateSelector(),
-                vol.Required(OV_STANDING): _number(0, 1000, "any", "p/day"),
-                vol.Required(OV_RATE): _number(0, 1000, "any", "p/kWh"),
+                vol.Required(OV_STANDING): _number(*PRICE_RANGE, "any", "p/day"),
+                vol.Required(OV_RATE): _number(*PRICE_RANGE, "any", "p/kWh"),
             }
         )
         return self.async_show_form(

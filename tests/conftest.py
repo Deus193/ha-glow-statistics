@@ -12,6 +12,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.glow_statistics.api import (
     GlowAuthError,
     GlowConnectionError,
+    GlowConsent,
     GlowResource,
     GlowTariff,
 )
@@ -46,6 +47,12 @@ class FakeGlow:
         self.failing_resources: set[str] = set()
         self.reading_calls: list[tuple[str, datetime, datetime]] = []
         self.catchups: list[str] = []
+        self.token_expires: datetime | None = None
+        self.consents: list[GlowConsent] = [
+            GlowConsent("mpan", True, datetime(2027, 11, 14, 23, 59, 59, tzinfo=UTC)),
+            GlowConsent("mprn", True, datetime(2027, 11, 14, 23, 59, 59, tzinfo=UTC)),
+        ]
+        self.consent_calls = 0
 
     def fill(
         self, rid: str, start: datetime, end: datetime, value: float | Callable[[datetime], float]
@@ -76,6 +83,11 @@ class FakeGlow:
     async def get_tariff(self, resource_id: str) -> GlowTariff | None:
         self._check()
         return self.tariffs.get(resource_id)
+
+    async def get_consents(self) -> list[GlowConsent]:
+        self._check()
+        self.consent_calls += 1
+        return self.consents
 
     async def get_readings(
         self, resource_id: str, start: datetime, end: datetime, pause: float = 0
