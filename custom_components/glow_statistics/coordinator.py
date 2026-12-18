@@ -46,7 +46,14 @@ from .statistics import (
     hourly_costs,
     hourly_from_slots,
 )
-from .tariffs import Prices, TariffResolver, fingerprint, overrides_for, record_api_tariff
+from .tariffs import (
+    Prices,
+    TariffResolver,
+    fingerprint,
+    note_tariff_seen,
+    overrides_for,
+    record_api_tariff,
+)
 
 _LOGGER = logging.getLogger(__name__)
 STORE_VERSION = 1
@@ -94,6 +101,7 @@ class Stream:
     fuel: Fuel
     resource: GlowResource
     suffix: str  # "" for the first meter of a fuel, "_2", "_3", ... for further ones
+    cost_resource: GlowResource | None = None  # Glow's half-hourly cost of this meter, in pence
 
     @property
     def key(self) -> str:
@@ -172,13 +180,40 @@ class GlowData:
 
 
 def build_streams(resources: list[GlowResource]) -> list[Stream]:
-    """Map Glow resources to the streams this integration imports."""
+    """Map Glow resources to the streams this integration imports.
+
+    A priced meter is paired with the cost resource of the same classifier (plus ``.cost``)
+    in the same virtual entity, in the order Glow lists them. Only a cost in pence is used.
+    """
     streams: list[Stream] = []
     for fuel in FUELS:
         matching = [r for r in resources if r.classifier == fuel.classifier]
+        costs = [
+            r
+            for r in resources
+            if fuel.tariff_fuel
+            and r.classifier == f"{fuel.classifier}.cost"
+            and (r.base_unit or "pence").lower() == "pence"
+        ]
         for index, resource in enumerate(matching):
-            streams.append(Stream(fuel, resource, "" if index == 0 else f"_{index + 1}"))
+            same_ve = [r for r in matching if r.ve_id == resource.ve_id]
+            ve_costs = [r for r in costs if r.ve_id == resource.ve_id]
+            position = same_ve.index(resource)
+            cost = ve_costs[position] if position < len(ve_costs) else None
+            streams.append(Stream(fuel, resource, "" if index == 0 else f"_{index + 1}", cost))
     return streams
+
+
+def _priced_by_glow(resolver: TariffResolver, start: datetime, end: datetime) -> bool:
+    """Whether any UK day from start to end is priced from Glow's tariff (no override)."""
+    day = start.astimezone(TARIFF_TZ).date()
+    last = end.astimezone(TARIFF_TZ).date()
+    while day <= last:
+        prices = resolver.for_day(day)
+        if prices is not None and prices.source != "override":
+            return True
+        day += timedelta(days=1)
+    return False
 
 
 class GlowCoordinator(DataUpdateCoordinator[GlowData]):
@@ -210,6 +245,8 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         self.request_pause = REQUEST_PAUSE
         self._reimports: dict[str, ReimportProgress] = {}
         self._backfills: dict[str, BackfillProgress] = {}
+        # Glow's cost over a long range (first import, re-import, repricing), resumed after a failure.
+        self._cost_jobs: dict[str, ReimportProgress] = {}
         # The connection to Hildebrand Glow, for the Glow Statistics page.
         self.activity = ActivityLog(hass, entry.entry_id)
         self.last_attempt: datetime | None = None  # end of the latest check, successful or not
@@ -261,7 +298,8 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
 
     def _fingerprint(self, stream: Stream) -> str:
         return fingerprint(
-            overrides_for(self.config_entry.options.get(CONF_OVERRIDES, []), stream.fuel.tariff_fuel or "")
+            overrides_for(self.config_entry.options.get(CONF_OVERRIDES, []), stream.fuel.tariff_fuel or ""),
+            glow_cost=stream.cost_resource is not None,
         )
 
     # ------------------------------------------------------------------- runs
@@ -481,10 +519,11 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             if tariff is not None:
                 api_tariff = (tariff.standing_charge, tariff.unit_rate)
                 history = stored["tariff_history"].setdefault(stream.cost_id, [])
-                if (
-                    record_api_tariff(history, today, tariff.standing_charge, tariff.unit_rate)
-                    and len(history) > 1
-                ):
+                seen = stored.setdefault("tariff_seen", {}).setdefault(stream.cost_id, {})
+                # A split tariff switches between rates it has shown recently: not worth a line.
+                news = note_tariff_seen(seen, history, today, tariff.standing_charge, tariff.unit_rate)
+                record_api_tariff(history, today, tariff.standing_charge, tariff.unit_rate)
+                if news:
                     self.activity.add(
                         INFO,
                         f"Glow's {stream.fuel.tariff_fuel} tariff{stream.label} changed to "
@@ -550,6 +589,34 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             if window_end < fetch_end and self.request_pause:
                 await asyncio.sleep(self.request_pause)
         return job.slots
+
+    async def _async_fetch_cost(
+        self, stream: Stream, start: datetime, end: datetime | None, now: datetime, long_range: bool
+    ) -> dict[datetime, float] | None:
+        """Glow's half-hourly cost (pence) of a meter from start to end (or now).
+
+        A long range is fetched window by window and resumed after a failed request, so a
+        retry continues where it stopped. None when the meter has no cost resource.
+        """
+        if stream.cost_resource is None:
+            return None
+        rid = stream.cost_resource.resource_id
+        fetch_end = min(now, end) if end is not None else now
+        if not long_range:
+            slots = await self.client.get_readings(rid, start, fetch_end, pause=self.request_pause)
+            if pending := self._cost_jobs.get(rid):
+                pending.slots.update({t: v for t, v in slots.items() if pending.start <= t < pending.cursor})
+            return slots
+        job = self._cost_jobs.get(rid)
+        if job is None or job.start > start or job.end != end or job.cursor > fetch_end:
+            job = self._cost_jobs[rid] = ReimportProgress(start, start, end)
+        while job.cursor < fetch_end:
+            window_end = min(job.cursor + MAX_PT30M_SPAN, fetch_end)
+            job.slots.update(await self.client.get_readings(rid, job.cursor, window_end))
+            job.cursor = window_end
+            if window_end < fetch_end and self.request_pause:
+                await asyncio.sleep(self.request_pause)
+        return {t: v for t, v in job.slots.items() if t >= start}
 
     async def _async_sync_stream(
         self,
@@ -633,8 +700,9 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         today_start = datetime.combine(today, datetime.min.time(), TARIFF_TZ).astimezone(UTC)
         result.today_kwh = round(sum(v for h, v in changes.items() if h >= today_start), 3)
 
-        # 4. Cost: hourly kWh x unit rate, plus each UK day's standing charge in its first
-        #    hour. Rows cover the same hours as the kWh statistic.
+        # 4. Cost: each hour's usage priced by Glow's half-hourly cost or kWh x unit rate (see
+        #    hourly_costs), plus each UK day's standing charge in its first hour. Rows cover
+        #    the same hours as the kWh statistic.
         if stream.cost_id and resolver is not None:
             result.prices = resolver.for_day(today)
             if not resolver.has_any:
@@ -643,7 +711,16 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
                     stream.energy_id,
                 )
                 return result
-            costs = hourly_costs(changes, write_start, end, resolver)
+            glow_pence = None
+            if _priced_by_glow(resolver, write_start, end):
+                glow_pence = await self._async_fetch_cost(
+                    stream,
+                    write_start,
+                    force_end,
+                    now,
+                    long_range=rebuild_cost or result.backfilled or force_start is not None,
+                )
+            costs = hourly_costs(changes, write_start, end, resolver, glow_pence, slots)
             if rebuild_cost:
                 cost_base = 0.0
             else:
@@ -659,6 +736,8 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             )
             result.today_cost = round(sum(v for h, v in costs.items() if h >= today_start), 6)
             stored["override_fingerprint"][stream.cost_id] = self._fingerprint(stream)
+            if stream.cost_resource is not None:
+                self._cost_jobs.pop(stream.cost_resource.resource_id, None)
         return result
 
     async def async_reimport(self, start: date, end: date | None = None) -> None:

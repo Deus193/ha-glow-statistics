@@ -340,7 +340,13 @@ async def test_bounded_reimport_service(
     )
     await settle(hass)
 
-    assert summer_data.reading_calls == [(ELEC, start, end), (GAS, start, end)]
+    # Glow's cost of the same day comes with it, and nothing outside it.
+    assert summer_data.reading_calls == [
+        (ELEC, start, end),
+        ("res-elec-cost", start, end),
+        (GAS, start, end),
+        ("res-gas-cost", start, end),
+    ]
     after = await hourly(hass, E_ID)
     after_cost = await hourly(hass, E_COST)
     assert list(after) == list(before)
@@ -377,7 +383,12 @@ async def test_reimport_dst_bounds(
     await hass.services.async_call(DOMAIN, "reimport", {"start_date": day, "end_date": day}, blocking=True)
     await settle(hass)
 
-    assert fake_glow.reading_calls == [(ELEC, start, end), (GAS, start, end)]
+    assert fake_glow.reading_calls == [
+        (ELEC, start, end),
+        ("res-elec-cost", start, end),
+        (GAS, start, end),
+        ("res-gas-cost", start, end),
+    ]
 
 
 @pytest.mark.parametrize("end_date", ["2026-06-09", "2026-07-16"])

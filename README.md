@@ -36,6 +36,8 @@ half-hours seen since UK midnight. At UK midnight, totals and rates become unava
 their first successful polls for the new day. Totals then stay unknown until a completed reading
 arrives and may be partial. A measured zero counts, including the daily standing charge for a priced meter.
 Daily cost uses the full reading precision even when the consumption sensor rounds to 0.001 kWh.
+Today's cost uses Glow's half-hourly cost where Glow has one, so a split tariff isn't priced at
+whichever rate is in force when it is asked.
 If Glow omits the tariff, live sensors keep the last rate and standing charge received that UK
 day until a new tariff arrives or the integration reloads. Without a live rate they use the
 stored tariff history when available. Dated overrides still take priority.
@@ -125,18 +127,28 @@ can also change all of these on the page's Settings tab.
 
 ### Tariffs and cost
 
-Costs are calculated per hour: kWh × unit rate. Each UK day's standing charge goes in the first hour
-of that day, which is 00:00 GMT or 23:00 UTC in summer. Prices include VAT.
+Costs are calculated per hour. Each UK day's standing charge goes in the first hour of that day,
+which is 00:00 GMT or 23:00 UTC in summer. Prices include VAT.
 
-* **By default** the integration uses the unit rate and standing charge from Glow's tariff API. Glow
-  only reports the *current* tariff. The integration records each change it sees, so later days keep
-  the price that applied on that day. Days before the first recorded tariff use the oldest one.
+* **By default** each half hour costs what Glow says it cost: the same half-hourly cost the Bright
+  app shows. This follows split (time-of-use) tariffs, such as a cheaper rate overnight. The
+  standing charge comes from Glow's tariff API.
+* A half hour Glow hasn't priced yet, or a meter without Glow's cost, uses kWh × the unit rate from
+  Glow's tariff API. Glow only reports the rate in force when asked. The integration records the
+  changes it sees, keeping the last rate of each day, so later days keep the price that applied on
+  that day. Days before the first recorded tariff use the oldest one. A day on a split tariff gets
+  one rate this way, so it is only right once Glow's cost arrives, which the look-back window picks up.
 * **Overrides** replace Glow's tariff for the days they cover. An override has a fuel, a first day,
   an optional last day, a standing charge (p/day) and a unit rate (p/kWh). An override without a
   last day lasts until the next override of that fuel starts. Days outside every override use Glow's
   tariff.
 * Adding or removing an override recalculates the **whole** cost history. The kWh statistics do
   not change.
+* Overrides have a single unit rate, so they don't suit a split tariff. If Glow prices yours
+  correctly (check the Bright app), leave the days to Glow.
+* Updating to 1.0.0 recalculates the whole cost history once, from Glow's half-hourly cost. This
+  fetches Glow's cost back to your first reading, about one request per 10 days per fuel, so a few
+  years take a few minutes.
 
 #### Example
 
@@ -223,9 +235,10 @@ meter's m³ by Glow. There is no m³ statistic. kWh is what UK suppliers bill.
 The integration uses `https://api.glowmarkt.com/api/v0-1/` with the Bright app's public
 `applicationId`, following Glowmarkt's *API Description Individual User* (v1.7). The login token
 lasts 7 days and is reused. Requests are spaced out during a backfill. A normal refresh makes about
-five requests per metered fuel at the default hourly interval (history, catchup, current-day
-readings and separate tariff lookups for history and live prices). A live tariff override skips
-one lookup. Once a day it also asks `user/verification/status` until when Glow may read each meter.
+seven requests per metered fuel at the default hourly interval (history, Glow's half-hourly cost,
+catchup, current-day readings and cost, and separate tariff lookups for history and live prices). A
+live tariff override skips one lookup. The cost comes from the meter's `<fuel>.consumption.cost`
+resource; days covered by an override don't fetch it. Once a day it also asks `user/verification/status` until when Glow may read each meter.
 Only the type (MPAN or MPRN), whether it is verified and the end date are kept, not the number.
 
 ## Troubleshooting

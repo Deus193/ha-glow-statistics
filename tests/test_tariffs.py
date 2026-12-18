@@ -6,9 +6,12 @@ from datetime import date
 
 import pytest
 
+from custom_components.glow_statistics.api import GlowResource
+from custom_components.glow_statistics.coordinator import build_streams
 from custom_components.glow_statistics.statistics import (
     build_rows,
     day_start_hours,
+    glow_or_rate,
     hourly_costs,
     hourly_from_slots,
 )
@@ -16,6 +19,7 @@ from custom_components.glow_statistics.tariffs import (
     TariffOverride,
     TariffResolver,
     fingerprint,
+    note_tariff_seen,
     overrides_for,
     record_api_tariff,
 )
@@ -58,9 +62,10 @@ def test_consecutive_overrides() -> None:
 def test_api_history() -> None:
     """Days before the first recorded API tariff use the earliest one; later days the latest before them."""
     history: list = []
-    assert record_api_tariff(history, date(2026, 5, 1), 50.0, 24.0)
-    assert not record_api_tariff(history, date(2026, 5, 2), 50.0, 24.0)
-    assert record_api_tariff(history, date(2026, 6, 1), 52.0, 26.0)
+    record_api_tariff(history, date(2026, 5, 1), 50.0, 24.0)
+    record_api_tariff(history, date(2026, 5, 2), 50.0, 24.0)
+    record_api_tariff(history, date(2026, 6, 1), 52.0, 26.0)
+    assert history == [["2026-05-01", 50.0, 24.0], ["2026-06-01", 52.0, 26.0]]
     resolver = TariffResolver([], [tuple(h) for h in history])
     assert resolver.for_day(date(2025, 1, 1)).unit_rate == 24.0
     assert resolver.for_day(date(2026, 5, 31)).unit_rate == 24.0
@@ -99,3 +104,76 @@ def test_hourly_buckets_and_rows() -> None:
     rows = build_rows(hours, utc(2026, 1, 1, 0), utc(2026, 1, 1, 2), 10.0, 3)
     assert [r["sum"] for r in rows] == [10.5, 10.5, 10.5]
     assert [r["start"] for r in rows] == [utc(2026, 1, 1, h) for h in range(3)]
+
+
+def test_split_tariff_keeps_one_entry_a_day() -> None:
+    """A rate that changes during the day keeps the last one seen; a day ending as before adds none."""
+    history: list = [["2026-12-01", 50.0, 36.0]]
+    record_api_tariff(history, date(2026, 12, 18), 50.0, 8.5)
+    assert history[-1] == ["2026-12-18", 50.0, 8.5]
+    record_api_tariff(history, date(2026, 12, 18), 50.0, 36.0)
+    assert history == [["2026-12-01", 50.0, 36.0]]
+    record_api_tariff(history, date(2026, 12, 19), 52.0, 36.0)
+    record_api_tariff(history, date(2026, 12, 19), 52.0, 8.5)
+    assert history == [["2026-12-01", 50.0, 36.0], ["2026-12-19", 52.0, 8.5]]
+
+
+def test_tariff_news() -> None:
+    """Only a tariff not seen in the last 7 days is news; the first one ever is not."""
+    seen: dict = {}
+    assert not note_tariff_seen(seen, [], date(2026, 12, 1), 50.0, 36.0)
+    history = [["2026-12-01", 50.0, 36.0]]
+    assert note_tariff_seen(seen, history, date(2026, 12, 2), 50.0, 8.5)
+    assert not note_tariff_seen(seen, history, date(2026, 12, 2), 50.0, 36.0)
+    assert not note_tariff_seen(seen, history, date(2026, 12, 8), 50.0, 8.5)
+    assert note_tariff_seen(seen, history, date(2026, 12, 20), 50.0, 36.0)
+    # Upgrading: the newest history entry counts as seen.
+    assert not note_tariff_seen({}, history, date(2026, 12, 18), 50.0, 36.0)
+    assert note_tariff_seen({}, history, date(2026, 12, 18), 50.0, 8.5)
+
+
+def test_glow_or_rate() -> None:
+    assert glow_or_rate(0.5, 4.25, 36.0) == 4.25
+    assert glow_or_rate(0.5, None, 36.0) == 18.0  # not priced by Glow yet
+    assert glow_or_rate(0.5, 0.0, 36.0) == 18.0  # Glow's 0 with usage: not worked out yet
+    assert glow_or_rate(0.0, 0.0, 36.0) == 0.0
+    assert glow_or_rate(0.5, -1.0, 36.0) == -1.0  # a negative price is Glow's to give
+
+
+def test_hourly_costs_from_glow() -> None:
+    """Half hours with a reading are priced on their own; others by the hour."""
+    resolver = TariffResolver([], [("2026-12-01", 50.0, 36.0)])
+    start, end = utc(2026, 12, 18, 0), utc(2026, 12, 18, 2)
+    kwh = {start: 1.0, utc(2026, 12, 18, 1): 1.0, end: 1.0}
+    glow = {start: 4.25, utc(2026, 12, 18, 0, 30): 4.25, utc(2026, 12, 18, 1): 4.25, end: 18.0}
+    slots = {utc(2026, 12, 18, 1): 0.5, utc(2026, 12, 18, 1, 30): 0.5}
+    costs = hourly_costs(kwh, start, end, resolver, glow, slots)
+    assert costs[start] == pytest.approx((8.5 + 50) / 100)  # Glow's cost, plus the standing charge
+    assert costs[utc(2026, 12, 18, 1)] == pytest.approx((4.25 + 18.0) / 100)  # second half not priced yet
+    assert costs[end] == pytest.approx(0.18)
+    assert hourly_costs(kwh, start, end, resolver)[start] == pytest.approx((36 + 50) / 100)
+
+
+def test_fingerprint_marks_glow_cost() -> None:
+    gas = overrides_for(GAS_OVERRIDES, "gas")
+    assert fingerprint(gas, glow_cost=True) != fingerprint(gas)
+    assert fingerprint(gas, glow_cost=False) == fingerprint(gas)
+
+
+def test_meters_pair_with_their_cost_resource() -> None:
+    def res(rid: str, classifier: str, ve: str, unit: str | None = None) -> GlowResource:
+        return GlowResource(rid, classifier, rid, unit, ve, ve)
+
+    streams = build_streams(
+        [
+            res("e1", "electricity.consumption", "ve-1"),
+            res("e2", "electricity.consumption", "ve-2"),
+            res("c2", "electricity.consumption.cost", "ve-2"),
+            res("g1", "gas.consumption", "ve-1"),
+            res("x1", "electricity.export", "ve-1"),
+            res("c1", "electricity.consumption.cost", "ve-1", "pence"),
+            res("g-gbp", "gas.consumption.cost", "ve-1", "GBP"),  # not pence: not used
+        ]
+    )
+    pairs = {s.key: s.cost_resource.resource_id if s.cost_resource else None for s in streams}
+    assert pairs == {"electricity": "c1", "electricity_2": "c2", "gas": None, "electricity_export": None}

@@ -13,6 +13,7 @@ from homeassistant.util import dt as dt_util
 from .api import GlowAuthError, GlowError
 from .const import DOMAIN, TARIFF_TZ
 from .coordinator import GlowCoordinator, Stream
+from .statistics import glow_or_rate
 from .tariffs import Prices
 
 _LOGGER = logging.getLogger(__name__)
@@ -25,6 +26,8 @@ class LiveMeter:
         self.history = history
         self.stream = stream
         self.slots: dict[datetime, float] = {}
+        # Glow's half-hourly cost of today (pence), for split tariffs; empty without a cost resource.
+        self.cost_slots: dict[datetime, float] = {}
         self._last_tariff: tuple[date, Prices] | None = None
         self.usage = DataUpdateCoordinator[tuple[date, float | None]](
             history.hass,
@@ -62,7 +65,37 @@ class LiveMeter:
                 if start <= t and t + timedelta(minutes=30) <= now and isfinite(v)
             }
         )
+        await self._cost(start, now)
         return day, sum(self.slots.values()) if self.slots else None
+
+    async def _cost(self, start: datetime, now: datetime) -> None:
+        """Today's half-hourly cost from Glow. Without it, cost today uses the rate in force."""
+        self.cost_slots = {t: v for t, v in self.cost_slots.items() if start <= t < now}
+        if self.stream.cost_resource is None:
+            return
+        try:
+            costs = await self.history.client.get_readings(self.stream.cost_resource.resource_id, start, now)
+        except GlowAuthError as err:
+            raise ConfigEntryAuthFailed(str(err)) from err
+        except GlowError as err:
+            _LOGGER.debug("Could not get today's cost for %s: %s", self.stream.energy_id, err)
+            return
+        self.cost_slots.update(
+            {
+                t: v
+                for t, v in costs.items()
+                if start <= t and t + timedelta(minutes=30) <= now and isfinite(v)
+            }
+        )
+
+    def cost_today(self, prices: Prices) -> float:
+        """Today's cost in GBP, standing charge included, from the usage seen so far."""
+        if prices.source == "override" or not self.cost_slots:
+            return sum(self.slots.values()) * prices.unit_rate / 100 + prices.standing_charge / 100
+        pence = sum(
+            glow_or_rate(kwh, self.cost_slots.get(slot), prices.unit_rate) for slot, kwh in self.slots.items()
+        )
+        return (pence + prices.standing_charge) / 100
 
     async def _tariff(self) -> tuple[date, Prices | None]:
         day = dt_util.now(TARIFF_TZ).date()

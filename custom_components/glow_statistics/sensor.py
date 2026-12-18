@@ -191,9 +191,13 @@ class GlowSensor(CoordinatorEntity, SensorEntity):
                 return None
             result.prices = live.tariff.data[1]
             if result.prices and result.today_kwh is not None:
-                result.today_cost = round(
-                    (result.today_kwh * result.prices.unit_rate + result.prices.standing_charge) / 100, 6
-                )
+                if live.cost_slots and result.prices.source != "override":
+                    # Glow's own half-hourly cost follows split tariffs; one rate for the day can't.
+                    result.today_cost = round(live.cost_today(result.prices), 6)
+                else:
+                    result.today_cost = round(
+                        (result.today_kwh * result.prices.unit_rate + result.prices.standing_charge) / 100, 6
+                    )
         return result
 
     @property

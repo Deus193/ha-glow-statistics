@@ -1,4 +1,10 @@
-"""Tariffs: dated per-fuel overrides from the options flow, with Glow's tariff as fallback."""
+"""Tariffs: dated per-fuel overrides from the options flow, with Glow's tariff as fallback.
+
+Glow's tariff endpoint only tells the rate in force when it is asked. On a split
+(time-of-use) tariff that changes during the day, so days priced from Glow use Glow's own
+half-hourly cost where it has one (see ``statistics.hourly_costs``), and the rates recorded
+here are a fallback.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +12,7 @@ import hashlib
 import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 # Option keys of one override
@@ -15,6 +21,9 @@ OV_START = "start"
 OV_END = "end"
 OV_STANDING = "standing_charge"  # pence per day, incl. VAT
 OV_RATE = "unit_rate"  # pence per kWh, incl. VAT
+
+# A rate Glow returns to within this long is a split tariff switching rates, not news.
+TARIFF_SEEN_FOR = timedelta(days=7)
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,12 +72,18 @@ def overrides_for(options_overrides: Iterable[Mapping[str, Any]], fuel: str) -> 
     return sorted(items, key=lambda o: o.start)
 
 
-def fingerprint(overrides: Iterable[TariffOverride]) -> str:
-    """Stable hash of a fuel's overrides; a change triggers a full cost rebuild."""
-    payload = [
+def fingerprint(overrides: Iterable[TariffOverride], glow_cost: bool = False) -> str:
+    """Stable hash of how a fuel is priced; a change triggers a full cost rebuild.
+
+    ``glow_cost`` (Glow's half-hourly cost is used) is left out when False, so costs written
+    before it existed are rebuilt once where Glow has a cost resource, and only there.
+    """
+    payload: list[Any] = [
         [o.start.isoformat(), o.end.isoformat() if o.end else None, o.standing_charge, o.unit_rate]
         for o in sorted(overrides, key=lambda o: o.start)
     ]
+    if glow_cost:
+        payload.append("glow-half-hourly-cost")
     return hashlib.sha256(json.dumps(payload).encode()).hexdigest()[:16]
 
 
@@ -119,13 +134,46 @@ class TariffResolver:
         return Prices(chosen[1], chosen[2], "api")
 
 
+def _same(entry: list[Any], standing_charge: float, unit_rate: float) -> bool:
+    return abs(entry[1] - standing_charge) < 1e-9 and abs(entry[2] - unit_rate) < 1e-9
+
+
 def record_api_tariff(
     history: list[list[Any]], today: date, standing_charge: float, unit_rate: float
+) -> None:
+    """Keep Glow's tariff as one entry per day it changed: the last one seen that day.
+
+    A split tariff switches rates during the day; the day's earlier entry is replaced, and
+    dropped when the day ends where the previous day did.
+    """
+    if history and history[-1][0] == today.isoformat():
+        history.pop()
+    if not (history and _same(history[-1], standing_charge, unit_rate)):
+        history.append([today.isoformat(), standing_charge, unit_rate])
+
+
+def _tariff_key(standing_charge: float, unit_rate: float) -> str:
+    return f"{round(standing_charge, 6):g}|{round(unit_rate, 6):g}"
+
+
+def note_tariff_seen(
+    seen: dict[str, str],
+    history: list[list[Any]],
+    today: date,
+    standing_charge: float,
+    unit_rate: float,
 ) -> bool:
-    """Append Glow's current tariff to the history when it changed; True if appended."""
-    if history:
-        _, last_sc, last_rate = history[-1]
-        if abs(last_sc - standing_charge) < 1e-9 and abs(last_rate - unit_rate) < 1e-9:
-            return False
-    history.append([today.isoformat(), standing_charge, unit_rate])
-    return True
+    """Remember a tariff Glow returned; True if it is news (not seen in the last 7 days).
+
+    The first tariff ever seen is not news. Before ``seen`` existed, the newest entry of the
+    history stands in for it.
+    """
+    if not seen and history:
+        seen[_tariff_key(history[-1][1], history[-1][2])] = today.isoformat()
+    oldest = (today - TARIFF_SEEN_FOR).isoformat()
+    for key in [k for k, day in seen.items() if day < oldest]:
+        del seen[key]
+    key = _tariff_key(standing_charge, unit_rate)
+    news = bool(history) and key not in seen
+    seen[key] = today.isoformat()
+    return news
