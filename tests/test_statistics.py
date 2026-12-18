@@ -15,6 +15,7 @@ from homeassistant.components.recorder.statistics import (
 )
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.components.recorder.common import (
@@ -304,6 +305,84 @@ async def test_reimport_service(recorder_mock, hass: HomeAssistant, summer_data,
     cost = await hourly(hass, E_COST)
     assert next(iter(cost)) == utc(2026, 6, 1)
     assert_monotonic(cost)
+
+
+async def test_bounded_reimport_service(
+    recorder_mock, hass: HomeAssistant, summer_data, config_entry
+) -> None:
+    """Only the requested UK day is fetched; subsequent hourly deltas survive rebasing."""
+    start, end = utc(2026, 6, 9, 23), utc(2026, 6, 10, 23)
+    # Recorded kWh is rounded to three decimals. Repricing the next hour from it loses precision.
+    summer_data.fill(ELEC, end, end + timedelta(hours=1), 0.2502)
+    await setup_integration(hass, config_entry)
+    before = await hourly(hass, E_ID)
+    before_cost = await hourly(hass, E_COST)
+    before_latest = {
+        fuel: hass.states.get(f"sensor.glow_statistics_{fuel}_latest_reading").state
+        for fuel in ("electricity", "gas")
+    }
+    summer_data.fill(ELEC, start, end, 0.5)
+    # A correction outside the requested range must not be fetched.
+    summer_data.fill(ELEC, end, end + timedelta(hours=1), 2.0)
+    summer_data.reading_calls.clear()
+
+    await hass.services.async_call(
+        DOMAIN, "reimport", {"start_date": "2026-06-10", "end_date": "2026-06-10"}, blocking=True
+    )
+    await settle(hass)
+
+    assert summer_data.reading_calls == [(ELEC, start, end), (GAS, start, end)]
+    after = await hourly(hass, E_ID)
+    after_cost = await hourly(hass, E_COST)
+    assert list(after) == list(before)
+    assert after[start - timedelta(hours=1)] == before[start - timedelta(hours=1)]
+    deltas = changes(after)
+    assert all(deltas[h] == 1.0 for h in after if start <= h < end)
+    assert changes(after)[end] == changes(before)[end]
+    assert after[end] == pytest.approx(before[end] + 12.0)
+    old_costs, new_costs = changes(before_cost), changes(after_cost)
+    assert all(new_costs[h] == value for h, value in old_costs.items() if h >= end)
+    assert after_cost[end] == pytest.approx(before_cost[end] + 12.0 * 0.245)
+    assert after_cost[max(after_cost)] == pytest.approx(before_cost[max(before_cost)] + 12.0 * 0.245)
+    for fuel, latest in before_latest.items():
+        assert hass.states.get(f"sensor.glow_statistics_{fuel}_latest_reading").state == latest
+
+
+@pytest.mark.parametrize(
+    ("day", "start", "end"),
+    [
+        ("2026-03-29", utc(2026, 3, 29), utc(2026, 3, 29, 23)),
+        ("2026-10-25", utc(2026, 10, 24, 23), utc(2026, 10, 26)),
+    ],
+)
+async def test_reimport_dst_bounds(
+    recorder_mock, hass: HomeAssistant, fake_glow, freezer, config_entry, day, start, end
+) -> None:
+    """Inclusive UK dates use the correct 23- or 25-hour day."""
+    freezer.move_to(end + timedelta(days=1))
+    fake_glow.fill(ELEC, start, end, 0.25)
+    fake_glow.fill(GAS, start, end, 1.0)
+    await setup_integration(hass, config_entry)
+    fake_glow.reading_calls.clear()
+
+    await hass.services.async_call(DOMAIN, "reimport", {"start_date": day, "end_date": day}, blocking=True)
+    await settle(hass)
+
+    assert fake_glow.reading_calls == [(ELEC, start, end), (GAS, start, end)]
+
+
+@pytest.mark.parametrize("end_date", ["2026-06-09", "2026-07-16"])
+async def test_reimport_invalid_range(
+    recorder_mock, hass: HomeAssistant, summer_data, config_entry, end_date
+) -> None:
+    """A reversed or future end date is rejected before API requests."""
+    await setup_integration(hass, config_entry)
+    summer_data.reading_calls.clear()
+    with pytest.raises(ServiceValidationError):
+        await hass.services.async_call(
+            DOMAIN, "reimport", {"start_date": "2026-06-10", "end_date": end_date}, blocking=True
+        )
+    assert summer_data.reading_calls == []
 
 
 async def test_auth_failure_starts_reauth(

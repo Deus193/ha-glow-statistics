@@ -34,6 +34,7 @@ BACKFILL_EMPTY_WINDOWS: Final = 3
 
 SERVICE_REIMPORT: Final = "reimport"
 ATTR_START_DATE: Final = "start_date"
+ATTR_END_DATE: Final = "end_date"
 
 
 @dataclass(frozen=True, slots=True)

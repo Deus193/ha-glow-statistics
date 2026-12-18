@@ -144,7 +144,10 @@ meter's m³ by Glow. There is no m³ statistic. kWh is what UK suppliers bill.
 * Hours Glow has no data for yet are not written. The statistics end at the newest reading.
 * **Re-import:** the `glow_statistics.reimport` action (Developer tools → Actions) fetches
   everything from a date onwards and rewrites from there. Use it to fill a gap older than the window
-  or to extend the backfill:
+  or to extend the backfill. Optionally set `end_date` to the last UK day to fetch (inclusive;
+  no later than today). Later hourly consumption and costs are retained while their running
+  totals reflect earlier corrections. Changing tariff overrides still triggers a full cost
+  recalculation. Omit the end date to fetch up to now:
 
   ```yaml
   action: glow_statistics.reimport

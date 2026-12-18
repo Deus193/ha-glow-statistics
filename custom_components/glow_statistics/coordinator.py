@@ -11,7 +11,7 @@ from typing import Any
 from homeassistant.components.recorder.statistics import async_add_external_statistics
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, ServiceValidationError
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -189,11 +189,14 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         except GlowError as err:
             raise UpdateFailed(f"Glowmarkt API error: {err}") from err
 
-    async def async_sync(self, force_start: datetime | None = None) -> GlowData:
-        """Fetch and write all streams; ``force_start`` re-imports from that time."""
+    async def async_sync(
+        self, force_start: datetime | None = None, force_end: datetime | None = None
+    ) -> GlowData:
+        """Fetch and write all streams; optionally limit the re-import fetch range."""
         async with self._sync_lock:
             stored = await self.async_stored()
             today = dt_util.now(TARIFF_TZ).date()
+            previous_data = self.data
             data = GlowData(last_run=dt_util.utcnow())
             # Publishing a finished meter replaces self.data. Carry the others forward until
             # each succeeds, without attributing yesterday's readings to a new UK day.
@@ -208,7 +211,7 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             for stream in self.streams:
                 try:
                     data.streams[stream.key] = await self._async_run_stream(
-                        stream, stored, today, force_start
+                        stream, stored, today, force_start, force_end
                     )
                 except GlowAuthError:
                     raise
@@ -217,6 +220,14 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
                     _LOGGER.warning("Could not update %s: %s", stream.energy_id, err)
                     data.failed[stream.key] = str(err)
                     continue
+                if force_end is not None and previous_data is not None:
+                    # A historical fetch must not make the latest-reading sensor go backwards.
+                    previous = previous_data.streams.get(stream.key)
+                    result = data.streams[stream.key]
+                    if previous and previous.last_reading:
+                        result.last_reading = max(
+                            result.last_reading or previous.last_reading, previous.last_reading
+                        )
                 # Show finished meters straight away; a first run can take many minutes.
                 self.data = data
                 self.async_update_listeners()
@@ -226,7 +237,12 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             return data
 
     async def _async_run_stream(
-        self, stream: Stream, stored: dict[str, Any], today: date, force_start: datetime | None
+        self,
+        stream: Stream,
+        stored: dict[str, Any],
+        today: date,
+        force_start: datetime | None,
+        force_end: datetime | None,
     ) -> StreamData:
         api_tariff = None
         if stream.cost_id:
@@ -236,7 +252,7 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
                 history = stored["tariff_history"].setdefault(stream.cost_id, [])
                 record_api_tariff(history, today, tariff.standing_charge, tariff.unit_rate)
         await self.client.catchup(stream.resource.resource_id)
-        result = await self._async_sync_stream(stream, stored, force_start)
+        result = await self._async_sync_stream(stream, stored, force_start, force_end)
         result.api_tariff = api_tariff
         return result
 
@@ -268,7 +284,11 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         return slots
 
     async def _async_sync_stream(
-        self, stream: Stream, stored: dict[str, Any], force_start: datetime | None
+        self,
+        stream: Stream,
+        stored: dict[str, Any],
+        force_start: datetime | None,
+        force_end: datetime | None,
     ) -> StreamData:
         hass = self.hass
         now = dt_util.utcnow()
@@ -279,8 +299,9 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         #    (extended back to the last stored hour if Home Assistant was off for longer).
         if force_start is not None:
             fetch_start = floor_hour(force_start)
+            fetch_end = min(now, force_end) if force_end is not None else now
             slots = await self.client.get_readings(
-                stream.resource.resource_id, fetch_start, now, pause=self.request_pause
+                stream.resource.resource_id, fetch_start, fetch_end, pause=self.request_pause
             )
         elif last is None:
             slots = await self._async_fetch_backfill(stream, now)
@@ -350,7 +371,10 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             if rebuild_cost:
                 cost_base = 0.0
             else:
-                cost_base, _, _ = await async_window(hass, stream.cost_id, write_start)
+                cost_base, stored_costs, _ = await async_window(hass, stream.cost_id, write_start)
+                if force_end is not None:
+                    # Rebase later sums without repricing those hours from rounded recorder kWh.
+                    costs.update({h: value for h, value in stored_costs.items() if force_end <= h <= end})
             cost_rows = build_rows(costs, write_start, end, cost_base, 6)
             async_add_external_statistics(
                 hass,
@@ -361,11 +385,19 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             stored["override_fingerprint"][stream.cost_id] = self._fingerprint(stream)
         return result
 
-    async def async_reimport(self, start: date) -> None:
-        """Re-import everything from a UK date onwards (service call)."""
+    async def async_reimport(self, start: date, end: date | None = None) -> None:
+        """Re-import an inclusive range of UK dates, or from start to now."""
+        today = dt_util.now(TARIFF_TZ).date()
+        if end is not None and (end < start or end > today):
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="invalid_reimport_range")
         start_dt = datetime.combine(start, datetime.min.time(), TARIFF_TZ).astimezone(UTC)
         try:
-            data = await self.async_sync(force_start=start_dt)
+            end_dt = (
+                datetime.combine(end + timedelta(days=1), datetime.min.time(), TARIFF_TZ).astimezone(UTC)
+                if end is not None
+                else None
+            )
+            data = await self.async_sync(force_start=start_dt, force_end=end_dt)
         except GlowAuthError as err:
             self.config_entry.async_start_reauth(self.hass)
             raise ConfigEntryAuthFailed(str(err)) from err
