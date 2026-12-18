@@ -35,22 +35,24 @@
         "title": "Glow Statistics options",
         "description": "Tariff overrides (prices incl. VAT; days not covered use Glow's tariff):\n{overrides}",
         "menu_options": {
-          "settings": "Refresh interval and look-back",
+          "settings": "Refresh, look-back and the Glow page",
           "add_override": "Add a tariff override",
           "remove_override": "Remove tariff overrides"
         }
       },
       "settings": {
-        "title": "Refresh interval and look-back",
+        "title": "Refresh, look-back and the Glow page",
         "data": {
           "scan_interval": "Refresh interval",
           "lookback_days": "Look-back window",
-          "backfill_days": "Backfill limit"
+          "backfill_days": "Backfill limit",
+          "show_panel": "Show the Glow Statistics page in the sidebar"
         },
         "data_description": {
           "scan_interval": "How often to fetch readings from Glow.",
           "lookback_days": "Each refresh rewrites this many days, so readings that reach Glow late are added to the hour they belong to.",
-          "backfill_days": "How far back the first import (or one after deleting the statistics) looks. It stops earlier when Glow has no more data."
+          "backfill_days": "How far back the first import (or one after deleting the statistics) looks. It stops earlier when Glow has no more data.",
+          "show_panel": "A page with yesterday's use and cost, the connection to Hildebrand Glow and these settings. It is shown to every user; only administrators can change settings on it."
         }
       },
       "add_override": {
@@ -73,7 +75,11 @@
     },
     "error": {
       "end_before_start": "The last day is before the first day.",
-      "duplicate_start": "This fuel already has an override starting on that day; remove it first."
+      "duplicate_start": "This fuel already has an override starting on that day; remove it first.",
+      "invalid_number": "Enter a number.",
+      "out_of_range": "This number is outside the allowed range.",
+      "invalid_date": "Enter a date.",
+      "invalid_fuel": "Choose electricity or gas."
     }
   },
   "selector": {

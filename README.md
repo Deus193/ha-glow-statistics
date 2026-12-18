@@ -68,17 +68,58 @@ folder, then restart Home Assistant.
 3. The first import runs in the background. It walks back in 10-day steps until Glow has no more
    data (at most the *backfill limit*, about 5 years by default). Each step is one API request, about
    one per second, so a few years of history takes a few minutes. Watch the
-   `..._latest_reading` sensor or **Developer tools → Statistics** for progress.
+   [Glow Statistics page](#the-glow-statistics-page), the `..._latest_reading` sensor or
+   **Developer tools → Statistics** for progress.
+
+## The Glow Statistics page
+
+The integration adds **Glow Statistics** to the sidebar. Every user can open it; only
+administrators see its Settings tab.
+
+**Overview**
+
+* *Yesterday's energy cost*: the electricity and gas cost of the last full UK day, standing charges
+  included. It says *Complete* once Glow has readings from after that day, and *Still arriving*
+  before then. A meter with no readings for over 3 days, or none yet, is left out, and the page
+  says so.
+* A card per meter: kWh used (or exported) yesterday, compared with the average of the 7 days
+  before; yesterday's cost; today so far; the unit rate and standing charge in use now, and whether
+  they come from Glow or your override.
+
+**Connection to Hildebrand Glow**
+
+* *Connection*: the last successful check, the last problem, when the next check runs, how long
+  the current sign-in lasts (it renews by itself), and until when Glow may read each meter (the
+  MPAN and MPRN permissions). A permission that ends within 30 days, or has ended, is flagged: renew
+  it in the Bright app.
+* *Meters*: each meter's newest reading, the missing half hours in the 24 hours up to it, and its
+  state: *Arriving*, *No new data* (nothing for over 3 days), *Last check failed* or *Waiting for
+  the first import*.
+* *Activity*: a plain-English log kept across restarts (the newest 200 lines), for example
+  *Imported the gas history*, *New readings saved*, *Checked Glow: nothing new*, *Glow's electricity
+  tariff changed*, *No new gas readings since …*, *Couldn't get electricity data from Glow*,
+  *Glow's permission to read your gas meter ends on …* and *Settings changed on this page*. A line
+  that repeats is counted instead of added again.
+
+**Settings** (administrators): the refresh interval, look-back window, backfill limit and whether
+the page is shown; tariff overrides (add and remove); and a re-import for a date range. These are
+the same settings as **Configure**, with the same checks. Saving restarts the integration, which
+takes a few seconds.
+
+To hide the page, untick *Show the Glow Statistics page* in Settings or Configure. Use Configure to
+bring it back.
 
 ## Options
 
-**Settings → Devices & services → Glow Statistics → Configure** has three pages:
+**Settings → Devices & services → Glow Statistics → Configure** has three pages. Administrators
+can also change all of these on the page's Settings tab.
 
-* **Refresh interval and look-back**
+* **Refresh, look-back and the Glow page**
   * *Refresh interval* (default 60 min). Glow receives DCC data a few times a day, so polling more
     often gains nothing.
   * *Look-back window* (default 10 days). Each refresh fetches and rewrites this many days.
   * *Backfill limit* (default 1830 days). The furthest back the first import looks.
+  * *Show the Glow Statistics page* in the sidebar (default on).
 * **Add a tariff override** (dated prices for one fuel, see below).
 * **Remove tariff overrides**.
 
@@ -184,7 +225,8 @@ The integration uses `https://api.glowmarkt.com/api/v0-1/` with the Bright app's
 lasts 7 days and is reused. Requests are spaced out during a backfill. A normal refresh makes about
 five requests per metered fuel at the default hourly interval (history, catchup, current-day
 readings and separate tariff lookups for history and live prices). A live tariff override skips
-one lookup.
+one lookup. Once a day it also asks `user/verification/status` until when Glow may read each meter.
+Only the type (MPAN or MPRN), whether it is verified and the end date are kept, not the number.
 
 ## Troubleshooting
 
@@ -206,8 +248,9 @@ python3.14 -m venv .venv
 ```
 
 The tests use `pytest-homeassistant-custom-component` with a fake Glowmarkt API. They cover the
-config and options flows, backfill, late-data correction, Glow tariff and override costs, and
-Energy dashboard validation.
+config and options flows, backfill, late-data correction, Glow tariff and override costs, Energy
+dashboard validation, and the Glow Statistics page: its figures, activity log, meter permissions,
+settings (administrators only) and sidebar entry.
 
 ## Credits
 
@@ -220,6 +263,12 @@ Thanks to [@Deus193](https://github.com/Deus193) for the reliability improvement
 * A failed re-import can be run again and reuses the windows that already succeeded.
 * The re-import action takes an optional `end_date`.
 * A meter that fails while another succeeds keeps its latest reading time.
+
+Thanks to [@david40i9](https://github.com/david40i9) for the design of the Glow Statistics page.
+Its Overview and its *Connection to Hildebrand Glow* section follow the Overview page and the
+*Link to Bright* section of their integration,
+[david40i9/ha-glow-dcc](https://github.com/david40i9/ha-glow-dcc). The code here is our own, without
+their charts.
 
 ## Licence
 

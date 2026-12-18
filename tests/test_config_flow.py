@@ -96,10 +96,16 @@ async def test_options_settings(hass: HomeAssistant, config_entry: MockConfigEnt
     config_entry.add_to_hass(hass)
     result = await _menu(hass, config_entry, "settings")
     result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {"scan_interval": 30, "lookback_days": 14, "backfill_days": 400}
+        result["flow_id"],
+        {"scan_interval": 30, "lookback_days": 14, "backfill_days": 400, "show_panel": False},
     )
     assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert config_entry.options == {"scan_interval": 30, "lookback_days": 14, "backfill_days": 400}
+    assert config_entry.options == {
+        "scan_interval": 30,
+        "lookback_days": 14,
+        "backfill_days": 400,
+        "show_panel": False,
+    }
 
 
 async def test_options_overrides(hass: HomeAssistant, config_entry: MockConfigEntry) -> None:

@@ -16,7 +16,8 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
-from .api import GlowAuthError, GlowClient, GlowConnectionError, GlowError, GlowResource
+from .activity import ERROR, INFO, WARNING, ActivityLog, uk_date, uk_time
+from .api import GlowAuthError, GlowClient, GlowConnectionError, GlowConsent, GlowError, GlowResource
 from .const import (
     BACKFILL_EMPTY_WINDOWS,
     CONF_BACKFILL_DAYS,
@@ -49,8 +50,41 @@ from .tariffs import Prices, TariffResolver, fingerprint, overrides_for, record_
 
 _LOGGER = logging.getLogger(__name__)
 STORE_VERSION = 1
+HALF_HOUR = timedelta(minutes=30)
+# A meter this long without a new reading is reported as quiet.
+QUIET_AFTER = timedelta(hours=24)
+# How often to ask Glow until when it may read each meter, and how early to warn.
+CONSENT_CHECK_EVERY = timedelta(days=1)
+CONSENT_WARN_BEFORE = timedelta(days=30)
+CONSENT_FUELS = {"mpan": "electricity", "mprn": "gas"}
 
 type GlowConfigEntry = ConfigEntry[GlowCoordinator]
+
+
+def missing_half_hours(slots: dict[datetime, float], end: datetime) -> int:
+    """Half hours without a reading in the 24 hours up to ``end`` (the newest reading)."""
+    return sum(1 for k in range(1, 49) if end - k * HALF_HOUR not in slots)
+
+
+def join_words(words: list[str]) -> str:
+    """ "a", "a and b", "a, b and c"."""
+    return words[0] if len(words) == 1 else f"{', '.join(words[:-1])} and {words[-1]}"
+
+
+def current_consents(consents: list[GlowConsent], now: datetime) -> dict[str, GlowConsent]:
+    """The permission that counts for each fuel: the verified one that lasts longest.
+
+    Glow keeps old, unverified records that have run out; they are left out.
+    """
+    best: dict[str, GlowConsent] = {}
+    for consent in consents:
+        fuel = CONSENT_FUELS.get(consent.kind)
+        if fuel is None or not (consent.verified or (consent.valid_until and consent.valid_until > now)):
+            continue
+        known = best.get(fuel)
+        if known is None or (consent.valid_until or now) > (known.valid_until or now):
+            best[fuel] = consent
+    return best
 
 
 @dataclass(slots=True)
@@ -82,6 +116,11 @@ class Stream:
     def label(self) -> str:
         """Suffix for names of further meters."""
         return f" ({self.suffix[1:]})" if self.suffix else ""
+
+    @property
+    def title(self) -> str:
+        """ "Electricity", "Gas", "Electricity export", "Gas (2)"."""
+        return f"{self.fuel.name.removesuffix(' consumption').capitalize()}{self.label}"
 
 
 @dataclass(slots=True)
@@ -119,6 +158,8 @@ class StreamData:
     api_tariff: tuple[float, float] | None = None
     rows_written: int = 0
     window_start: datetime | None = None
+    missing_half_hours: int | None = None  # in the 24 hours up to the newest reading
+    backfilled: bool = False  # this run fetched the whole history
 
 
 @dataclass(slots=True)
@@ -169,8 +210,29 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         self.request_pause = REQUEST_PAUSE
         self._reimports: dict[str, ReimportProgress] = {}
         self._backfills: dict[str, BackfillProgress] = {}
+        # The connection to Hildebrand Glow, for the Glow Statistics page.
+        self.activity = ActivityLog(hass, entry.entry_id)
+        self.last_attempt: datetime | None = None  # end of the latest check, successful or not
+        self.last_success: datetime | None = None  # end of the latest check that got any meter
+        self.last_error: tuple[datetime, str] | None = None
+        self.auth_failed = False
+        self.consents: list[GlowConsent] = []
+        self.consents_checked: datetime | None = None
+        self._quiet: set[str] = set()  # streams already reported as quiet
 
     # ---------------------------------------------------------------- helpers
+
+    @property
+    def busy(self) -> bool:
+        """Whether a check (or a re-import) is running now."""
+        return self._sync_lock.locked()
+
+    @property
+    def next_check(self) -> datetime | None:
+        """When the next scheduled check starts (roughly: the timer starts after each check)."""
+        if self.last_attempt is None or self.update_interval is None:
+            return None
+        return self.last_attempt + self.update_interval
 
     @property
     def lookback(self) -> timedelta:
@@ -217,57 +279,193 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
     ) -> GlowData:
         """Fetch and write all streams; optionally limit the re-import fetch range."""
         async with self._sync_lock:
-            # A new manual range supersedes all pending meters, even if tariff or catchup fails.
-            if force_start is not None:
-                start = floor_hour(force_start)
-                self._reimports = {
-                    rid: job
-                    for rid, job in self._reimports.items()
-                    if job.start == start and job.end == force_end
-                }
             stored = await self.async_stored()
-            today = dt_util.now(TARIFF_TZ).date()
-            previous_data = self.data
-            data = GlowData(last_run=dt_util.utcnow())
-            # Publishing a finished meter replaces self.data. Carry the others forward until
-            # each succeeds, without attributing yesterday's readings to a new UK day.
-            if self.data:
-                same_day = self.data.last_run and self.data.last_run.astimezone(TARIFF_TZ).date() == today
-                for key, previous in self.data.streams.items():
-                    pending = replace(previous, rows_written=0, window_start=None)
-                    if not same_day:
-                        pending.today_kwh = pending.today_cost = None
-                        pending.prices = pending.api_tariff = None
-                    data.streams[key] = pending
-            for stream in self.streams:
-                try:
-                    data.streams[stream.key] = await self._async_run_stream(
-                        stream, stored, today, force_start, force_end
-                    )
-                except GlowAuthError:
-                    raise
-                except GlowError as err:
-                    # Keep going with the other meters; this one is retried next refresh.
-                    _LOGGER.warning("Could not update %s: %s", stream.energy_id, err)
-                    data.failed[stream.key] = str(err)
-                    continue
-                if force_end is not None and previous_data is not None:
-                    # A historical fetch must not make the latest-reading sensor go backwards.
-                    previous = previous_data.streams.get(stream.key)
-                    result = data.streams[stream.key]
-                    if previous and previous.last_reading:
-                        result.last_reading = max(
-                            result.last_reading or previous.last_reading, previous.last_reading
-                        )
-                # Show finished meters straight away; a first run can take many minutes.
-                self.data = data
-                self.async_update_listeners()
+            try:
+                data = await self._async_sync_streams(stored, force_start, force_end)
+            except GlowAuthError:
+                self._note_auth_failure()
+                raise
+            self._note_sync(data, stored, force_start, force_end)
+            await self._async_check_consents()
             await self._store.async_save(stored)
             if self.streams and len(data.failed) == len(self.streams):
                 raise GlowConnectionError("; ".join(data.failed.values()))
-            if force_start is not None and not data.failed:
-                self._reimports.clear()
             return data
+
+    async def _async_sync_streams(
+        self, stored: dict[str, Any], force_start: datetime | None, force_end: datetime | None
+    ) -> GlowData:
+        # A new manual range supersedes all pending meters, even if tariff or catchup fails.
+        if force_start is not None:
+            start = floor_hour(force_start)
+            self._reimports = {
+                rid: job
+                for rid, job in self._reimports.items()
+                if job.start == start and job.end == force_end
+            }
+        today = dt_util.now(TARIFF_TZ).date()
+        previous_data = self.data
+        data = GlowData(last_run=dt_util.utcnow())
+        # Publishing a finished meter replaces self.data. Carry the others forward until
+        # each succeeds, without attributing yesterday's readings to a new UK day.
+        if self.data:
+            same_day = self.data.last_run and self.data.last_run.astimezone(TARIFF_TZ).date() == today
+            for key, previous in self.data.streams.items():
+                pending = replace(previous, rows_written=0, window_start=None, backfilled=False)
+                if not same_day:
+                    pending.today_kwh = pending.today_cost = None
+                    pending.prices = pending.api_tariff = None
+                data.streams[key] = pending
+        for stream in self.streams:
+            try:
+                data.streams[stream.key] = await self._async_run_stream(
+                    stream, stored, today, force_start, force_end
+                )
+            except GlowAuthError:
+                raise
+            except GlowError as err:
+                # Keep going with the other meters; this one is retried next refresh.
+                _LOGGER.warning("Could not update %s: %s", stream.energy_id, err)
+                data.failed[stream.key] = str(err)
+                continue
+            if force_end is not None and previous_data is not None:
+                # A historical fetch must not make the latest-reading sensor go backwards.
+                previous = previous_data.streams.get(stream.key)
+                result = data.streams[stream.key]
+                if (
+                    previous
+                    and previous.last_reading
+                    and (result.last_reading is None or previous.last_reading > result.last_reading)
+                ):
+                    result.last_reading = previous.last_reading
+                    result.missing_half_hours = previous.missing_half_hours
+            # Show finished meters straight away; a first run can take many minutes.
+            self.data = data
+            self.async_update_listeners()
+        if force_start is not None and not data.failed:
+            self._reimports.clear()
+        return data
+
+    # ------------------------------------------ connection to Hildebrand Glow
+
+    def _note_auth_failure(self) -> None:
+        self.last_attempt = dt_util.utcnow()
+        self.last_error = (self.last_attempt, "Bright rejected the saved email or password")
+        self.auth_failed = True
+        self.activity.add(
+            ERROR,
+            "Bright rejected the saved email or password. "
+            "Log in again when Home Assistant asks (Settings → Devices & services).",
+        )
+
+    def _note_sync(
+        self,
+        data: GlowData,
+        stored: dict[str, Any],
+        force_start: datetime | None,
+        force_end: datetime | None,
+    ) -> None:
+        """Record how the check went, and add what is worth knowing to the activity log."""
+        now = dt_util.utcnow()
+        self.last_attempt = now
+        self.auth_failed = False
+        latest_seen: dict[str, str] = stored.setdefault("latest_reading", {})
+        done = [s for s in self.streams if s.key not in data.failed]
+        if done:
+            self.last_success = now
+        if data.failed:
+            first_error = next(iter(data.failed.values()))
+            self.last_error = (now, first_error)
+            failed = [s.title.lower() for s in self.streams if s.key in data.failed]
+            self.activity.add(
+                WARNING,
+                f"Couldn't get {join_words(failed)} data from Glow ({first_error}). "
+                "Trying again at the next check.",
+            )
+        new: list[str] = []
+        imported = False
+        newest: datetime | None = None
+        for stream in done:
+            result = data.streams.get(stream.key)
+            latest = result.last_reading if result else None
+            if result is None or latest is None:
+                continue
+            newest = max(newest or latest, latest)
+            seen = dt_util.parse_datetime(latest_seen.get(stream.key) or "")
+            latest_seen[stream.key] = latest.isoformat()
+            if result.backfilled and seen is None and force_start is None:
+                imported = True
+                start = result.first_hour or latest
+                self.activity.add(
+                    INFO,
+                    f"Imported the {stream.title.lower()} history: {uk_date(start)} "
+                    f"to {uk_time(latest, now)}.",
+                )
+            elif seen is None or latest > seen:
+                new.append(f"{stream.title.lower()} up to {uk_time(latest, now)}")
+        if force_start is not None:
+            if done:
+                # The last hour before the (exclusive) end lies on the last day, even on 23-hour days.
+                last_hour = force_end - HOUR if force_end else None
+                span = (
+                    f"{uk_date(force_start)} to {uk_date(last_hour)}"
+                    if last_hour
+                    else f"{uk_date(force_start)} on"
+                )
+                names = join_words([s.title.lower() for s in done])
+                self.activity.add(INFO, f"Re-imported {names} from {span}.")
+        elif new:
+            self.activity.add(INFO, f"New readings saved: {join_words(new)}.")
+        elif done and not data.failed and not imported:
+            self.activity.add(
+                INFO,
+                f"Checked Glow: nothing new. Newest reading {uk_time(newest, now)}."
+                if newest
+                else "Checked Glow: no readings yet.",
+            )
+        # A meter that goes quiet is reported once, until readings arrive again.
+        for stream in self.streams:
+            result = data.streams.get(stream.key)
+            if result is None or result.last_reading is None:
+                continue
+            if now - result.last_reading <= QUIET_AFTER:
+                self._quiet.discard(stream.key)
+            elif stream.key not in self._quiet:
+                self._quiet.add(stream.key)
+                self.activity.add(
+                    WARNING,
+                    f"No new {stream.title.lower()} readings since {uk_time(result.last_reading, now)}. "
+                    "If this lasts, check that the Bright app shows them.",
+                )
+
+    async def _async_check_consents(self) -> None:
+        """Once a day, ask until when Glow may read each meter, and warn before it runs out."""
+        now = dt_util.utcnow()
+        if self.consents_checked and now - self.consents_checked < CONSENT_CHECK_EVERY:
+            return
+        try:
+            consents = await self.client.get_consents()
+        except GlowError as err:
+            _LOGGER.debug("Could not read Glow's meter permissions: %s", err)
+            return
+        self.consents_checked = now
+        self.consents = consents
+        for fuel, consent in current_consents(consents, now).items():
+            until = consent.valid_until
+            if until is None:
+                continue
+            if until <= now:
+                self.activity.add(
+                    ERROR,
+                    f"Glow's permission to read your {fuel} meter ended on {uk_date(until)}. "
+                    "Renew it in the Bright app.",
+                )
+            elif until - now <= CONSENT_WARN_BEFORE:
+                self.activity.add(
+                    WARNING,
+                    f"Glow's permission to read your {fuel} meter ends on {uk_date(until)}. "
+                    "Renew it in the Bright app.",
+                )
 
     async def _async_run_stream(
         self,
@@ -283,7 +481,15 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             if tariff is not None:
                 api_tariff = (tariff.standing_charge, tariff.unit_rate)
                 history = stored["tariff_history"].setdefault(stream.cost_id, [])
-                record_api_tariff(history, today, tariff.standing_charge, tariff.unit_rate)
+                if (
+                    record_api_tariff(history, today, tariff.standing_charge, tariff.unit_rate)
+                    and len(history) > 1
+                ):
+                    self.activity.add(
+                        INFO,
+                        f"Glow's {stream.fuel.tariff_fuel} tariff{stream.label} changed to "
+                        f"{tariff.unit_rate:g}p/kWh and {tariff.standing_charge:g}p a day.",
+                    )
         await self.client.catchup(stream.resource.resource_id)
         result = await self._async_sync_stream(stream, stored, force_start, force_end)
         result.api_tariff = api_tariff
@@ -369,6 +575,7 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         elif last is None or stream.resource.resource_id in self._backfills:
             slots = await self._async_fetch_backfill(stream, now)
             fetch_start = floor_hour(min(slots)) if slots else None
+            result.backfilled = True
         else:
             fetch_start = floor_hour(min(now - self.lookback, last[0]))
             slots = await self.client.get_readings(
@@ -381,7 +588,8 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             )
         api_hours = hourly_from_slots(slots)
         if slots:
-            result.last_reading = max(slots) + timedelta(minutes=30)
+            result.last_reading = max(slots) + HALF_HOUR
+            result.missing_half_hours = missing_half_hours(slots, result.last_reading)
         if fetch_start is None:
             _LOGGER.warning("Glow returned no readings for %s yet", stream.energy_id)
             return result
