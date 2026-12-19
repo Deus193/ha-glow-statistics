@@ -1,7 +1,7 @@
 """What the Overview of the Glow Statistics page shows, worked out on the server.
 
-Yesterday's use and cost come from the integration's own long-term statistics, added up by UK
-day. Today's figures and the prices now are the integration's sensors, which the page reads
+The last 30 days' and yesterday's use and cost come from the integration's own long-term
+statistics, added up by UK day. The 30 days are full UK days ending yesterday. Today's figures and the prices now are the integration's sensors, which the page reads
 straight from Home Assistant's states, so they update as soon as the sensors do.
 """
 
@@ -19,8 +19,9 @@ from homeassistant.util import dt as dt_util
 
 from .const import CONF_OVERRIDES, DOMAIN, TARIFF_TZ
 from .coordinator import GlowConfigEntry, GlowCoordinator, Stream, current_consents
-from .tariffs import overrides_for
+from .tariffs import TariffResolver, overrides_for
 
+PERIOD_DAYS = 30  # the Overview's totals: the 30 full UK days up to yesterday
 COMPARE_DAYS = 7  # yesterday is compared with the daily average of the days before it
 QUIET_DAYS = 3  # a meter this long without readings shows a note instead of its figures
 SUBTITLES = {
@@ -34,6 +35,10 @@ SENSOR_KEYS = ("consumption_today", "cost_today", "unit_rate", "standing_charge"
 def uk_midnight(day: date) -> datetime:
     """Start of a UK day, in UTC."""
     return datetime.combine(day, datetime.min.time(), TARIFF_TZ).astimezone(UTC)
+
+
+def _hhmm(minutes: int) -> str:
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
 
 def _iso(when: datetime | None) -> str | None:
@@ -94,11 +99,16 @@ def _meter(
     usage = daily.get(stream.energy_id, {})
     costs = daily.get(stream.cost_id, {}) if stream.cost_id else {}
     before = [usage[d] for k in range(1, COMPARE_DAYS + 1) if (d := yesterday - timedelta(days=k)) in usage]
+    first = yesterday - timedelta(days=PERIOD_DAYS - 1)
+    period = [first + timedelta(days=k) for k in range(PERIOD_DAYS)]
+    used_days = [d for d in period if d in usage]
+    cost_days = [d for d in period if d in costs]
     overrides = overrides_for(
         coordinator.config_entry.options.get(CONF_OVERRIDES, []), stream.fuel.tariff_fuel or ""
     )
     today = yesterday + timedelta(days=1)
-    override_today = any(o.start <= today and (o.end is None or today <= o.end) for o in overrides)
+    prices_today = TariffResolver(overrides, []).for_day(today)
+    override_today = prices_today is not None
     if latest is None:
         state = "waiting"
     elif now - latest > timedelta(days=QUIET_DAYS):
@@ -124,8 +134,21 @@ def _meter(
             # The day is complete once the newest reading reaches the end of it.
             "complete": latest is not None and latest >= uk_midnight(today),
         },
+        "last_30_days": {
+            "first": first.isoformat(),
+            "last": yesterday.isoformat(),
+            "kwh": round(sum(usage[d] for d in used_days), 3) if used_days else None,
+            "cost": round(sum(costs[d] for d in cost_days), 2) if cost_days else None,
+            # Days with readings; fewer than 30 when the history is shorter or readings stopped.
+            "days": len(used_days),
+        },
         "week_before_kwh": round(sum(before) / len(before), 3) if len(before) == COMPARE_DAYS else None,
         "price_source": "override" if override_today else ("glow" if stream.cost_id else None),
+        # Today's override's time-of-day rates (UK clock time); its unit rate covers the rest.
+        "time_rates": [
+            {"from": _hhmm(t.start), "to": _hhmm(t.end), "unit_rate": t.unit_rate}
+            for t in (prices_today.time_rates if prices_today else ())
+        ],
     }
 
 
@@ -157,7 +180,7 @@ async def async_overview(hass: HomeAssistant, entry: GlowConfigEntry) -> dict[st
     now = dt_util.utcnow()
     yesterday = now.astimezone(TARIFF_TZ).date() - timedelta(days=1)
     ids = [i for s in coordinator.streams for i in (s.energy_id, s.cost_id) if i]
-    daily = await _daily(hass, ids, yesterday - timedelta(days=COMPARE_DAYS), yesterday)
+    daily = await _daily(hass, ids, yesterday - timedelta(days=max(PERIOD_DAYS - 1, COMPARE_DAYS)), yesterday)
     meters = [
         _meter(coordinator, stream, _entities(hass, entry, stream), daily, yesterday, now)
         for stream in coordinator.streams

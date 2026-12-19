@@ -91,7 +91,8 @@ class LiveMeter:
     def cost_today(self, prices: Prices) -> float:
         """Today's cost in GBP, standing charge included, from the usage seen so far."""
         if prices.source == "override" or not self.cost_slots:
-            return sum(self.slots.values()) * prices.unit_rate / 100 + prices.standing_charge / 100
+            pence = sum(kwh * prices.rate_at(slot) for slot, kwh in self.slots.items())
+            return (pence + prices.standing_charge) / 100
         pence = sum(
             glow_or_rate(kwh, self.cost_slots.get(slot), prices.unit_rate) for slot, kwh in self.slots.items()
         )

@@ -4,6 +4,10 @@ Glow's tariff endpoint only tells the rate in force when it is asked. On a split
 (time-of-use) tariff that changes during the day, so days priced from Glow use Glow's own
 half-hourly cost where it has one (see ``statistics.hourly_costs``), and the rates recorded
 here are a fallback.
+
+An electricity override can have time-of-day rates: bands of UK clock time, on the half hour,
+each with its own unit rate (for example 8.5p from 00:00 to 06:00). Its unit rate covers the
+hours no band does.
 """
 
 from __future__ import annotations
@@ -12,18 +16,53 @@ import hashlib
 import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
+
+from .const import TARIFF_TZ
 
 # Option keys of one override
 OV_FUEL = "fuel"
 OV_START = "start"
 OV_END = "end"
 OV_STANDING = "standing_charge"  # pence per day, incl. VAT
-OV_RATE = "unit_rate"  # pence per kWh, incl. VAT
+OV_RATE = "unit_rate"  # pence per kWh, incl. VAT; with time rates, for the hours they leave out
+OV_TIMES = "time_rates"  # electricity only, optional: a list of time bands
+# Keys of one time band. Times are UK clock time "HH:MM" on the hour or half hour; a band whose
+# end is not after its start runs past midnight ("23:30" to "05:30"), and "00:00" as the end is
+# midnight at the end of the day.
+TR_FROM = "from"
+TR_TO = "to"
+TR_RATE = "unit_rate"  # pence per kWh, incl. VAT
 
 # A rate Glow returns to within this long is a split tariff switching rates, not news.
 TARIFF_SEEN_FOR = timedelta(days=7)
+
+
+def clock_minutes(text: str) -> int:
+    """Minutes after midnight of "HH:MM"."""
+    hours, minutes = text.split(":")
+    return int(hours) * 60 + int(minutes)
+
+
+@dataclass(frozen=True, slots=True)
+class TimeRate:
+    """A unit rate for part of every day, in UK clock time."""
+
+    start: int  # minutes after UK midnight
+    end: int  # minutes after UK midnight; not after start means the band runs past midnight
+    unit_rate: float  # p/kWh
+
+    @classmethod
+    def from_option(cls, raw: Mapping[str, Any]) -> TimeRate:
+        """Build from a stored time band."""
+        return cls(clock_minutes(raw[TR_FROM]), clock_minutes(raw[TR_TO]), float(raw[TR_RATE]))
+
+    def covers(self, minute: int) -> bool:
+        """Whether the band includes this minute of the day."""
+        if self.start < self.end:
+            return self.start <= minute < self.end
+        return minute >= self.start or minute < self.end
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,8 +70,20 @@ class Prices:
     """Prices of one day, in pence incl. VAT."""
 
     standing_charge: float  # p/day
-    unit_rate: float  # p/kWh
+    unit_rate: float  # p/kWh; with time rates, for the hours no band covers
     source: str  # "override" or "api"
+    time_rates: tuple[TimeRate, ...] = ()
+
+    def rate_at(self, when: datetime) -> float:
+        """The unit rate at a moment (UK clock time decides the band)."""
+        if not self.time_rates:
+            return self.unit_rate
+        local = when.astimezone(TARIFF_TZ)
+        minute = local.hour * 60 + local.minute
+        for band in self.time_rates:
+            if band.covers(minute):
+                return band.unit_rate
+        return self.unit_rate
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +95,7 @@ class TariffOverride:
     end: date | None
     standing_charge: float
     unit_rate: float
+    time_rates: tuple[TimeRate, ...] = ()
 
     @classmethod
     def from_option(cls, raw: Mapping[str, Any]) -> TariffOverride:
@@ -55,6 +107,7 @@ class TariffOverride:
             end=date.fromisoformat(end) if end else None,
             standing_charge=float(raw[OV_STANDING]),
             unit_rate=float(raw[OV_RATE]),
+            time_rates=tuple(TimeRate.from_option(t) for t in raw.get(OV_TIMES) or ()),
         )
 
 
@@ -70,10 +123,17 @@ def fingerprint(overrides: Iterable[TariffOverride], glow_cost: bool = False) ->
     ``glow_cost`` (Glow's half-hourly cost is used) is left out when False, so costs written
     before it existed are rebuilt once where Glow has a cost resource, and only there.
     """
-    payload: list[Any] = [
-        [o.start.isoformat(), o.end.isoformat() if o.end else None, o.standing_charge, o.unit_rate]
-        for o in sorted(overrides, key=lambda o: o.start)
-    ]
+    payload: list[Any] = []
+    for o in sorted(overrides, key=lambda o: o.start):
+        item: list[Any] = [
+            o.start.isoformat(),
+            o.end.isoformat() if o.end else None,
+            o.standing_charge,
+            o.unit_rate,
+        ]
+        if o.time_rates:  # left out without them, so older overrides keep their fingerprint
+            item.append([[t.start, t.end, t.unit_rate] for t in o.time_rates])
+        payload.append(item)
     if glow_cost:
         payload.append("glow-half-hourly-cost")
     return hashlib.sha256(json.dumps(payload).encode()).hexdigest()[:16]
@@ -114,7 +174,7 @@ class TariffResolver:
             else:
                 break
         if current is not None and (current.end is None or day <= current.end):
-            return Prices(current.standing_charge, current.unit_rate, "override")
+            return Prices(current.standing_charge, current.unit_rate, "override", current.time_rates)
         if not self._history:
             return None
         chosen = self._history[0]

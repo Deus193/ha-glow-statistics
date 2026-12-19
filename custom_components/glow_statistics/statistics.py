@@ -104,9 +104,10 @@ def hourly_costs(
 ) -> dict[datetime, float]:
     """Cost in GBP of every hour in [start, end], plus the day's standing charge in its first hour.
 
-    Days with an override: kWh x its unit rate. Days priced from Glow: Glow's half-hourly cost
-    (``glow_pence``) where it has one, else kWh x Glow's recorded unit rate. Each half hour is
-    priced on its own where its reading is in ``kwh_slots``, else the hour as a whole.
+    Days with an override: kWh x its unit rate, or with time-of-day rates, each half hour's kWh x
+    the rate of its band. Days priced from Glow: Glow's half-hourly cost (``glow_pence``) where it
+    has one, else kWh x Glow's recorded unit rate. Each half hour is priced on its own where its
+    reading is in ``kwh_slots``, else the hour as a whole (split evenly for time-of-day rates).
     """
     midnights = day_start_hours(start, end)
     glow_hours: dict[datetime, float] = {}
@@ -120,7 +121,13 @@ def hourly_costs(
         if prices is not None:
             used = kwh.get(hour, 0.0)
             halves = (hour, hour + HALF_HOUR)
-            if prices.source == "override" or glow_pence is None:
+            if prices.time_rates:
+                if kwh_slots is not None and any(h in kwh_slots for h in halves):
+                    pence = sum(max(kwh_slots.get(h, 0.0), 0.0) * prices.rate_at(h) for h in halves)
+                else:
+                    pence = used / 2 * sum(prices.rate_at(h) for h in halves)
+                value = pence / 100
+            elif prices.source == "override" or glow_pence is None:
                 value = used * prices.unit_rate / 100
             elif kwh_slots is not None and any(h in kwh_slots for h in halves):
                 value = (

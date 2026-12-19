@@ -1,7 +1,7 @@
 /*
  * The Glow Statistics page in Home Assistant's sidebar.
  *
- * Overview: yesterday's energy cost, a card per meter, and the connection to Hildebrand Glow
+ * Overview: the last 30 days' energy cost, a card per meter, and the connection to Hildebrand Glow
  * (the connection itself, the meters' freshness and an activity log). Settings, for administrators:
  * every setting of the integration (its Configure dialog only links here), tariff overrides, a
  * re-import and the Bright login.
@@ -20,10 +20,12 @@ const REFRESH_MS = 60000;
 const BUSY_REFRESH_MS = 10000;
 
 const METERS = {
-  electricity: { icon: "mdi:transmission-tower-import", glyph: "↓", color: "var(--energy-grid-consumption-color, #488fc2)", used: "Used yesterday" },
-  export: { icon: "mdi:transmission-tower-export", glyph: "↑", color: "var(--energy-grid-return-color, #8353d1)", used: "Exported yesterday" },
-  gas: { icon: "mdi:fire", glyph: "▲", color: "var(--energy-gas-color, #8e021b)", used: "Used yesterday" },
+  electricity: { icon: "mdi:transmission-tower-import", glyph: "↓", color: "var(--energy-grid-consumption-color, #488fc2)" },
+  export: { icon: "mdi:transmission-tower-export", glyph: "↑", color: "var(--energy-grid-return-color, #8353d1)" },
+  gas: { icon: "mdi:fire", glyph: "▲", color: "var(--energy-gas-color, #8e021b)" },
 };
+const ORDER = { electricity: 0, gas: 1, export: 2 };
+const PERIOD_DAYS = 30; // the Overview's totals cover the 30 full UK days up to yesterday
 const CHIP_MARK = { good: "✓", warning: "!", error: "×", info: "i" };
 const STATE_CHIP = {
   arriving: ["good", "Arriving"],
@@ -63,6 +65,24 @@ function num(stateObj) {
 
 function parseDate(iso) {
   return iso ? new Date(iso) : null;
+}
+
+const MAX_TIME_RATES = 6; // time bands per override, as the integration allows
+const HALF_HOURS = Array.from({ length: 48 }, (_, k) => `${String(Math.floor(k / 2)).padStart(2, "0")}:${k % 2 ? "30" : "00"}`);
+
+function timeSelect(cls, value) {
+  return el("select", { class: cls, "aria-label": cls === "band-from" ? "Band starts at" : "Band ends at" },
+    HALF_HOURS.map((t) => el("option", { value: t, selected: t === value }, t)));
+}
+
+/** "8.50p 00:00–06:00, 15.00p 13:00–16:00". */
+function timeRatesText(f, bands) {
+  return bands.map((b) => `${f.pence(Number(b.unit_rate))} ${b.from}–${b.to}`).join(", ");
+}
+
+/** A calendar day ("2026-12-18") as a time on that day in any UK-ish time zone, for Fmt.day. */
+function dayDate(isoDay) {
+  return new Date(`${isoDay}T12:00:00Z`);
 }
 
 class Fmt {
@@ -112,7 +132,8 @@ class Fmt {
 
   kwh(value) {
     if (value === null || value === undefined) return "—";
-    const digits = Math.abs(value) < 10 ? 2 : 1;
+    const size = Math.abs(value);
+    const digits = size < 10 ? 2 : size < 100 ? 1 : 0;
     return `${value.toLocaleString(this.lang, { minimumFractionDigits: digits, maximumFractionDigits: digits })} kWh`;
   }
 
@@ -276,31 +297,54 @@ class GlowStatisticsPanel extends HTMLElement {
     }
   }
 
-  /** Yesterday's energy cost across the priced meters (export earns, so it is left out). */
+  /**
+   * The energy cost of the last 30 full UK days (to yesterday), then each meter's share. Export isn't
+   * priced by the integration, so it shows only the kWh sold.
+   */
   _hero(meters) {
     const f = this._fmt;
-    const bought = meters.filter((m) => m.kind !== "export");
-    const priced = bought.filter((m) => m.state !== "quiet" && m.state !== "waiting");
-    if (!priced.length) return null;
-    const left = bought.filter((m) => !priced.includes(m)).map((m) => m.title.toLowerCase());
-    const names = (list) => (list.length > 1 ? `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}` : list[0]);
-    const scope = left.length
-      ? `${names(priced.map((m) => m.title.toLowerCase()))} only: no ${names(left)} readings`
-      : "including standing charges";
-    const costs = priced.map((m) => m.yesterday.cost);
-    if (costs.some((c) => c === null)) {
-      return el("section", { class: "hero" },
-        el("span", { class: "label" }, "Yesterday's energy cost"),
-        el("span", { class: "figure" }, "—"),
-        el("span", { class: "sub" }, "Waiting for yesterday's readings from Glow."));
+    if (!meters.length) return null;
+    const label = el("span", { class: "label" }, "Energy cost, last 30 days");
+    const withData = meters
+      .filter((m) => m.last_30_days && m.last_30_days.days > 0)
+      .sort((a, b) => (ORDER[a.kind] ?? 9) - (ORDER[b.kind] ?? 9));
+    if (!withData.length) {
+      return el("section", { class: "hero" }, label, el("span", { class: "figure" }, "—"),
+        el("span", { class: "sub" }, "Waiting for readings from Glow."));
     }
-    const complete = priced.every((m) => m.yesterday.complete);
+    const period = withData[0].last_30_days;
+    const bought = withData.filter((m) => m.kind !== "export");
+    const costs = bought.map((m) => m.last_30_days.cost).filter((c) => c !== null);
+    const notes = [`${f.day(dayDate(period.first))} to ${f.day(dayDate(period.last))}, including standing charges`];
+    for (const m of meters) {
+      const days = m.last_30_days ? m.last_30_days.days : 0;
+      if (!days) notes.push(`no ${m.title.toLowerCase()} readings`);
+      else if (days < PERIOD_DAYS) notes.push(`${m.title.toLowerCase()} has readings on ${days} of the ${PERIOD_DAYS} days`);
+    }
+    const complete = withData.every((m) => m.yesterday.complete);
+    const parts = withData.map((m) => {
+      const p = m.last_30_days;
+      const style = METERS[m.kind] || METERS.electricity;
+      const exported = m.kind === "export";
+      return el("div", { class: "part", style: `--accent:${style.color}` },
+        el("span", { class: "name" }, m.title),
+        el("span", { class: "amount" }, exported ? this._kwh(p.kwh) : f.gbp(p.cost)),
+        el("span", { class: "small" }, exported ? "sold, not priced" : f.kwh(p.kwh)));
+    });
     return el("section", { class: "hero" },
-      el("span", { class: "label" }, "Yesterday's energy cost"),
-      el("span", { class: "figure" }, f.gbp(costs.reduce((a, b) => a + b, 0))),
+      label,
+      el("span", { class: "figure" }, costs.length ? f.gbp(costs.reduce((a, b) => a + b, 0)) : "—"),
       el("div", { class: "row" },
-        complete ? chip("good", "Complete") : chip("info", "Still arriving"),
-        el("span", { class: "sub" }, scope)));
+        complete ? chip("good", "Complete") : chip("info", "Yesterday still arriving"),
+        el("span", { class: "sub" }, notes.join("; "))),
+      el("div", { class: "split" }, parts));
+  }
+
+  /** A kWh figure with a small unit, so three fit side by side in a meter card. */
+  _kwh(value) {
+    const text = this._fmt.kwh(value);
+    if (!text.endsWith(" kWh")) return text;
+    return el("span", {}, text.slice(0, -4), el("span", { class: "unit" }, " kWh"));
   }
 
   _meterCard(meter) {
@@ -329,42 +373,50 @@ class GlowStatisticsPanel extends HTMLElement {
     }
 
     const y = meter.yesterday;
+    const p = meter.last_30_days;
+    const exported = meter.kind === "export";
     const stats = el("div", { class: "stats" });
     let trend = null;
     if (y.kwh !== null && meter.week_before_kwh) {
       const pct = Math.round(((y.kwh - meter.week_before_kwh) / meter.week_before_kwh) * 100);
       const up = pct > 0;
       // More use costs more; more export earns more.
-      const good = meter.kind === "export" ? up : !up;
+      const good = exported ? up : !up;
       trend = pct === 0
         ? el("span", { class: "trend" }, "same as the 7 days before")
         : el("span", { class: `trend ${good ? "better" : "worse"}` }, `${up ? "▲" : "▼"} ${Math.abs(pct)}% vs the 7 days before`);
     }
-    stats.append(this._stat(METERS[meter.kind] ? METERS[meter.kind].used : "Used yesterday", f.kwh(y.kwh),
+    // First row: the last 30 days, yesterday and today. Export has no cost.
+    stats.append(this._stat(exported ? "Exported in the last 30 days" : "Used in the last 30 days", this._kwh(p.kwh),
+      !exported && p.cost !== null ? `${f.gbp(p.cost)} incl. standing charges` : null,
+      p.days && p.days < PERIOD_DAYS ? `Readings on ${p.days} of the ${PERIOD_DAYS} days` : null));
+    stats.append(this._stat(exported ? "Exported yesterday" : "Used yesterday", this._kwh(y.kwh),
+      !exported && y.cost !== null ? `${f.gbp(y.cost)} incl. standing charge` : null,
       trend, y.kwh === null ? null : (y.complete ? "Complete" : "Still arriving")));
-    if (meter.kind !== "export") stats.append(this._stat("Cost yesterday", f.gbp(y.cost), "incl. standing charge"));
 
     const today = num(this._state(meter, "consumption_today"));
     const costToday = num(this._state(meter, "cost_today"));
-    stats.append(this._stat(meter.kind === "export" ? "Exported today" : "Today so far", f.kwh(today),
+    stats.append(this._stat(exported ? "Exported today" : "Today so far", this._kwh(today),
       costToday !== null ? `${f.gbp(costToday)} so far` : null, "Readings arrive hours late"));
 
     const rate = num(this._state(meter, "unit_rate"));
     const standing = num(this._state(meter, "standing_charge"));
     if (meter.entities && meter.entities.unit_rate) {
       const source = meter.price_source === "override" ? "your override" : "from Glow";
+      const bands = meter.time_rates && meter.time_rates.length ? timeRatesText(f, meter.time_rates) : null;
       stats.append(this._stat("Rate now", rate === null ? "—" : `${f.pence(rate * 100)}/kWh`,
-        standing === null ? null : `Standing ${f.pence(standing * 100)}/day`, rate === null ? null : source));
+        standing === null ? null : `Standing ${f.pence(standing * 100)}/day`, rate === null ? null : source, bands));
     }
     card.append(stats);
     return card;
   }
 
+  /** Label, figure and notes; the three line up across a row of the card (see .stat in the CSS). */
   _stat(label, figure, ...notes) {
     return el("div", { class: "stat" },
       el("span", { class: "label" }, label),
       el("span", { class: "value" }, figure),
-      notes.filter(Boolean).map((n) => (n instanceof Node ? n : el("span", { class: "small" }, n))));
+      el("div", { class: "notes" }, notes.filter(Boolean).map((n) => (n instanceof Node ? n : el("span", { class: "small" }, n)))));
   }
 
   _toConnection() {
@@ -613,34 +665,69 @@ class GlowStatisticsPanel extends HTMLElement {
         el("td", { "data-label": "From" }, dayText(o.start)),
         el("td", { "data-label": "To" }, o.end ? dayText(o.end) : "onwards"),
         el("td", { "data-label": "Standing charge" }, `${f.pence(o.standing_charge)}/day`),
-        el("td", { "data-label": "Unit rate" }, `${f.pence(o.unit_rate)}/kWh`),
+        el("td", { "data-label": "Unit rate" }, o.time_rates && o.time_rates.length
+          ? [timeRatesText(f, o.time_rates), el("span", { class: "small" }, `${f.pence(o.unit_rate)}/kWh other times`)]
+          : `${f.pence(o.unit_rate)}/kWh`),
         el("td", {}, el("button", {
           type: "button", class: "link danger", "aria-label": `Remove the ${o.fuel} override from ${o.start}`,
           onclick: () => saveOverrides(overrides.filter((_, i) => i !== index)),
         }, "Remove")))))))
       : el("p", { class: "sub" }, "None: every day uses Glow's tariff.");
     const [low, high] = s.limits.price;
+    // Time-of-day rates (electricity): bands of UK clock time, each with its own unit rate.
+    const bandList = el("div", { class: "bands" });
+    const addBand = el("button", { type: "button", class: "secondary", onclick: () => { bandList.append(bandRow()); updateBands(); } }, "Add a time band");
+    const bandRow = () => {
+      const row = el("div", { class: "band" },
+        el("div", { class: "field" }, el("label", {}, "From"), timeSelect("band-from", "00:00")),
+        el("div", { class: "field" }, el("label", {}, "To"), timeSelect("band-to", "06:00")),
+        el("div", { class: "field" }, el("label", {}, "Unit rate"),
+          el("div", { class: "with-unit" }, el("input", { class: "band-rate", type: "number", min: low, max: high, step: "any", required: true }), el("span", { class: "unit" }, "p/kWh"))),
+        el("button", { type: "button", class: "link danger", onclick: () => { row.remove(); updateBands(); } }, "Remove"));
+      return row;
+    };
+    const bandSection = el("div", { class: "band-section" },
+      el("h4", {}, "Time-of-day rates (optional)"),
+      el("p", { class: "sub" }, "For tariffs with cheaper hours, such as overnight. Times are UK time, on the hour or half hour; a band can run past midnight. The unit rate above covers the hours no band does."),
+      bandList, el("div", { class: "actions" }, addBand));
+    const updateBands = () => {
+      const electricity = form.querySelector("#ov_fuel").value === "electricity";
+      bandSection.hidden = !electricity;
+      bandList.querySelectorAll("input, select").forEach((input) => { input.disabled = !electricity; });
+      addBand.disabled = bandList.children.length >= MAX_TIME_RATES;
+      form.querySelector("#ov_rate_label").textContent = electricity && bandList.children.length ? "Unit rate (other times)" : "Unit rate";
+    };
     const form = el("form", {
       class: "add",
       onsubmit: (e) => {
         e.preventDefault();
         const value = (id) => form.querySelector(`#${id}`).value;
+        const fuel = value("ov_fuel");
+        const timeRates = fuel === "electricity"
+          ? [...bandList.children].map((row) => ({
+            from: row.querySelector(".band-from").value, to: row.querySelector(".band-to").value,
+            unit_rate: row.querySelector(".band-rate").value,
+          }))
+          : [];
         saveOverrides([...overrides, {
-          fuel: value("ov_fuel"), start: value("ov_start"), end: value("ov_end") || null,
+          fuel, start: value("ov_start"), end: value("ov_end") || null,
           standing_charge: value("ov_standing"), unit_rate: value("ov_rate"),
+          ...(timeRates.length ? { time_rates: timeRates } : {}),
         }]);
       },
     },
     el("div", { class: "fields" },
       el("div", { class: "field" }, el("label", { for: "ov_fuel" }, "Fuel"),
-        el("select", { id: "ov_fuel" }, el("option", { value: "electricity" }, "Electricity"), el("option", { value: "gas" }, "Gas"))),
+        el("select", { id: "ov_fuel", onchange: () => updateBands() }, el("option", { value: "electricity" }, "Electricity"), el("option", { value: "gas" }, "Gas"))),
       el("div", { class: "field" }, el("label", { for: "ov_start" }, "First day"), el("input", { id: "ov_start", type: "date", required: true })),
       el("div", { class: "field" }, el("label", { for: "ov_end" }, "Last day (optional)"), el("input", { id: "ov_end", type: "date" })),
       el("div", { class: "field" }, el("label", { for: "ov_standing" }, "Standing charge"),
         el("div", { class: "with-unit" }, el("input", { id: "ov_standing", type: "number", min: low, max: high, step: "any", required: true }), el("span", { class: "unit" }, "p/day"))),
-      el("div", { class: "field" }, el("label", { for: "ov_rate" }, "Unit rate"),
+      el("div", { class: "field" }, el("label", { for: "ov_rate", id: "ov_rate_label" }, "Unit rate"),
         el("div", { class: "with-unit" }, el("input", { id: "ov_rate", type: "number", min: low, max: high, step: "any", required: true }), el("span", { class: "unit" }, "p/kWh")))),
+    bandSection,
     el("div", { class: "actions" }, el("button", { type: "submit", class: "primary" }, "Add override")));
+    updateBands();
     return el("article", { class: "card" },
       el("h3", {}, "Tariff overrides"),
       el("p", { class: "sub" }, "Prices including VAT, used instead of Glow's tariff for every UK day from the first day (to the last day, if set). An override without a last day lasts until the next one for the same fuel starts. Changing overrides recalculates the whole cost history."),
@@ -717,6 +804,11 @@ h4 { font-size: 14px; font-weight: 500; margin: 16px 0 8px; }
 .hero { display: flex; flex-direction: column; gap: 6px; }
 .hero .label { color: var(--secondary-text-color); }
 .hero .figure { font-size: 48px; font-weight: 500; line-height: 1.1; }
+.split { display: flex; flex-wrap: wrap; gap: 12px 32px; margin-top: 8px; }
+.part { display: flex; flex-direction: column; padding-left: 10px; border-left: 4px solid var(--accent); }
+.part .name { color: var(--secondary-text-color); font-size: 13px; }
+.part .amount { font-size: 22px; font-weight: 500; }
+.part .small { margin-top: 0; }
 .card {
   background: var(--card-background-color, var(--ha-card-background)); border: 1px solid var(--divider-color);
   border-radius: var(--radius); padding: 16px; box-shadow: var(--ha-card-box-shadow, none);
@@ -729,10 +821,14 @@ h4 { font-size: 14px; font-weight: 500; margin: 16px 0 8px; }
   display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: 8px;
   color: #fff; flex: none; --mdc-icon-size: 20px; font-weight: 700;
 }
-.stats { display: grid; grid-template-columns: 1fr 1fr; gap: 16px 12px; margin-top: 14px; }
-.stat { display: flex; flex-direction: column; min-width: 0; }
-.stat .label { color: var(--secondary-text-color); font-size: 13px; }
-.stat .value { font-size: 24px; font-weight: 500; margin: 2px 0; }
+.stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px 12px; margin-top: 14px; }
+/* Each stat spans three rows of the card's grid, so labels, figures and notes line up across a row. */
+.stat { display: grid; grid-template-rows: subgrid; grid-row: span 3; row-gap: 2px; min-width: 0; }
+.stat .label { color: var(--secondary-text-color); font-size: 13px; align-self: end; }
+.stat .value { font-size: 22px; font-weight: 500; white-space: nowrap; }
+.stat .notes { display: flex; flex-direction: column; }
+.stat .notes .small, .stat .notes .trend { margin-top: 0; }
+.stat .unit, .part .unit { font-size: 13px; font-weight: 400; color: var(--secondary-text-color); }
 .trend { font-size: 13px; }
 .trend.better { color: var(--good); }
 .trend.worse { color: var(--error); }
@@ -792,6 +888,10 @@ input, select {
 .check input { margin-top: 3px; }
 .actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 16px; }
 .status:empty { display: none; }
+.band-section { margin-top: 8px; }
+.band-section[hidden] { display: none; }
+.band { display: grid; grid-template-columns: 1fr 1fr 2fr auto; gap: 8px 12px; align-items: end; margin-top: 8px; }
+.band .link { padding-bottom: 10px; }
 .settings .card p { margin: 8px 0 0; }
 @media (max-width: 600px) {
   .content { padding: 12px; }
@@ -799,7 +899,9 @@ input, select {
   .facts { grid-template-columns: 1fr; gap: 2px; }
   .facts dd { margin-bottom: 10px; }
   .log { grid-template-columns: 1fr; gap: 2px; }
-  .stats { grid-template-columns: 1fr 1fr; }
+  .band { grid-template-columns: 1fr 1fr; }
+  .band .field:nth-child(3) { grid-column: 1 / -1; }
+  .band .link { justify-self: start; padding: 0; }
   /* Tables become one block per row: name and state on top, the rest labelled below. */
   .stacked thead { display: none; }
   .stacked tr {

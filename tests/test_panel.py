@@ -116,6 +116,14 @@ async def test_overview(hass: HomeAssistant, summer_data, config_entry, hass_ws_
     # 14 July (UK): 24 hours at 0.5 kWh, priced at 24.5p/kWh plus 50p standing charge.
     assert elec["yesterday"] == {"day": "2026-07-14", "kwh": 12.0, "cost": 3.44, "complete": True}
     assert elec["week_before_kwh"] == 12.0
+    # The 30 full UK days up to yesterday, every one with readings.
+    assert elec["last_30_days"] == {
+        "first": "2026-06-15",
+        "last": "2026-07-14",
+        "kwh": 360.0,
+        "cost": 103.2,
+        "days": 30,
+    }
     assert elec["price_source"] == "glow"
     assert set(elec["entities"]) == {
         "consumption_today",
@@ -125,6 +133,8 @@ async def test_overview(hass: HomeAssistant, summer_data, config_entry, hass_ws_
         "last_reading",
     }
     assert meters["gas"]["yesterday"] == {"day": "2026-07-14", "kwh": 48.0, "cost": 3.18, "complete": True}
+    assert meters["gas"]["last_30_days"]["kwh"] == 1440.0
+    assert meters["gas"]["last_30_days"]["cost"] == pytest.approx(95.4)
 
     connection = result["connection"]
     assert connection["last_success"] is not None
@@ -182,11 +192,21 @@ async def test_overview_partial_day_and_override(
     assert elec["yesterday"]["complete"] is False
     assert elec["yesterday"]["kwh"] == 6.25
     assert elec["week_before_kwh"] is None
+    # Readings start on 13 July (01:00 UK), so the 30 days hold two days of readings.
+    assert elec["last_30_days"]["days"] == 2
+    assert elec["last_30_days"]["kwh"] == 17.75
     assert elec["price_source"] == "override"
     assert elec["missing_half_hours"] == 1
     gas = next(m for m in result["meters"] if m["key"] == "gas")
     assert gas["state"] == "waiting"
     assert gas["latest"] is None
+    assert gas["last_30_days"] == {
+        "first": "2026-06-15",
+        "last": "2026-07-14",
+        "kwh": None,
+        "cost": None,
+        "days": 0,
+    }
 
 
 async def test_overview_when_not_running(

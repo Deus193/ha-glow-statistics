@@ -33,6 +33,11 @@ from .statistics import CURRENCY
 PARALLEL_UPDATES = 0
 
 
+def _has_time_rates(meter: LiveMeter) -> bool:
+    data = meter.tariff.data
+    return bool(data and data[1] and data[1].time_rates)
+
+
 def _today_start() -> datetime:
     today = dt_util.now(TARIFF_TZ).date()
     return datetime.combine(today, datetime.min.time(), TARIFF_TZ).astimezone(UTC)
@@ -75,7 +80,8 @@ SENSORS: tuple[GlowSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=f"{CURRENCY}/{UnitOfEnergy.KILO_WATT_HOUR}",
         suggested_display_precision=4,
-        value_fn=lambda d: round(d.prices.unit_rate / 100, 6) if d.prices else None,
+        # With time-of-day rates, the rate of the band in force (re-checked every half hour).
+        value_fn=lambda d: round(d.prices.rate_at(dt_util.utcnow()) / 100, 6) if d.prices else None,
         cost_only=True,
     ),
     GlowSensorDescription(
@@ -124,18 +130,18 @@ async def async_setup_entry(
             )
 
     @callback
-    def expire_daily_states(now: datetime) -> None:
-        """Re-evaluate the UK date even when a poll is still pending."""
-        if now.astimezone(TARIFF_TZ).hour == 0:
-            for meter in meters:
+    def on_the_half_hour(now: datetime) -> None:
+        """Re-evaluate the UK date at midnight even when a poll is still pending, and the rate
+        in force when an override's time-of-day rates switch (always on the half hour)."""
+        local = now.astimezone(TARIFF_TZ)
+        midnight = local.hour == 0 and local.minute == 0
+        for meter in meters:
+            if midnight:
                 meter.usage.async_update_listeners()
-                if meter.stream.cost_id:
-                    meter.tariff.async_update_listeners()
+            if meter.stream.cost_id and (midnight or _has_time_rates(meter)):
+                meter.tariff.async_update_listeners()
 
-    # UK midnight is 23:00 UTC in summer and 00:00 UTC in winter.
-    entry.async_on_unload(
-        async_track_utc_time_change(hass, expire_daily_states, hour=[0, 23], minute=0, second=0)
-    )
+    entry.async_on_unload(async_track_utc_time_change(hass, on_the_half_hour, minute=[0, 30], second=0))
     async_add_entities(entities)
 
 
@@ -195,13 +201,9 @@ class GlowSensor(CoordinatorEntity, SensorEntity):
                 return None
             result.prices = live.tariff.data[1]
             if result.prices and result.today_kwh is not None:
-                if live.cost_slots and result.prices.source != "override":
-                    # Glow's own half-hourly cost follows split tariffs; one rate for the day can't.
-                    result.today_cost = round(live.cost_today(result.prices), 6)
-                else:
-                    result.today_cost = round(
-                        (result.today_kwh * result.prices.unit_rate + result.prices.standing_charge) / 100, 6
-                    )
+                # Half hour by half hour: Glow's own cost follows split tariffs, and an override's
+                # time-of-day rates price each half hour by its band.
+                result.today_cost = round(live.cost_today(result.prices), 6)
         return result
 
     @property

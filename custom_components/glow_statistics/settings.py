@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping
 from datetime import date
 from typing import Any
@@ -23,7 +24,10 @@ from .const import (
     SCAN_INTERVAL_RANGE,
     TARIFF_FUELS,
 )
-from .tariffs import OV_END, OV_FUEL, OV_RATE, OV_STANDING, OV_START
+from .tariffs import OV_END, OV_FUEL, OV_RATE, OV_STANDING, OV_START, OV_TIMES, TR_FROM, TR_RATE, TR_TO
+
+MAX_TIME_RATES = 6  # time bands per override
+_CLOCK = re.compile(r"(\d{1,2}):(\d{2})")
 
 NUMBERS: dict[str, tuple[tuple[int, int], int, str]] = {
     CONF_SCAN_INTERVAL: (SCAN_INTERVAL_RANGE, DEFAULT_SCAN_INTERVAL, "The refresh interval"),
@@ -82,6 +86,55 @@ def _date(field: str, value: Any, label: str) -> date:
         raise SettingsError(field, "invalid_date", f"The {label} must be a date.") from None
 
 
+def _clock(field: str, value: Any, label: str) -> int:
+    """Minutes after midnight of a time on the hour or half hour."""
+    match = _CLOCK.fullmatch(str(value or "").strip())
+    if not match or int(match[1]) > 23 or match[2] not in ("00", "30"):
+        raise SettingsError(
+            field, "invalid_time", f"The {label} must be a time on the hour or half hour, like 00:30."
+        )
+    return int(match[1]) * 60 + int(match[2])
+
+
+def _hhmm(minutes: int) -> str:
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def _time_rates(fuel: str, raw: Any) -> list[dict[str, Any]]:
+    """An override's time-of-day rates, cleaned up and sorted by start."""
+    if not raw:
+        return []
+    if fuel != "electricity":
+        raise SettingsError(OV_TIMES, "time_rates_gas", "Time-of-day rates are for electricity only.")
+    if not isinstance(raw, list) or not all(isinstance(band, Mapping) for band in raw):
+        raise SettingsError(OV_TIMES, "invalid_time_rates", "The time-of-day rates could not be read.")
+    if len(raw) > MAX_TIME_RATES:
+        raise SettingsError(
+            OV_TIMES, "too_many_time_rates", f"An override can have at most {MAX_TIME_RATES} time bands."
+        )
+    bands: list[tuple[int, int, float]] = []
+    taken: dict[int, int] = {}  # half hour of the day -> the band (1-based) that has it
+    for number, band in enumerate(raw, 1):
+        start = _clock(OV_TIMES, band.get(TR_FROM), f"start of time band {number}")
+        end = _clock(OV_TIMES, band.get(TR_TO), f"end of time band {number}")
+        if start == end:
+            raise SettingsError(
+                OV_TIMES, "empty_time_rate", f"Time band {number} starts and ends at {_hhmm(start)}."
+            )
+        half = start // 30
+        while half != end // 30:
+            if half in taken:
+                raise SettingsError(
+                    OV_TIMES,
+                    "overlapping_time_rates",
+                    f"Time bands {taken[half]} and {number} both include {_hhmm(half * 30)}.",
+                )
+            taken[half] = number
+            half = (half + 1) % 48
+        bands.append((start, end, _price(OV_TIMES, band.get(TR_RATE), f"unit rate of time band {number}")))
+    return [{TR_FROM: _hhmm(a), TR_TO: _hhmm(b), TR_RATE: rate} for a, b, rate in sorted(bands)]
+
+
 def check_override(raw: Mapping[str, Any], others: list[Mapping[str, Any]]) -> dict[str, Any]:
     """One tariff override, cleaned up; ``others`` are the overrides already kept."""
     fuel = raw.get(OV_FUEL)
@@ -97,13 +150,17 @@ def check_override(raw: Mapping[str, Any], others: list[Mapping[str, Any]]) -> d
             "duplicate_start",
             f"There is already a {fuel} override starting on {start.isoformat()}.",
         )
-    return {
+    out = {
         OV_FUEL: fuel,
         OV_START: start.isoformat(),
         OV_END: end.isoformat() if end else None,
         OV_STANDING: _price(OV_STANDING, raw.get(OV_STANDING), "standing charge"),
         OV_RATE: _price(OV_RATE, raw.get(OV_RATE), "unit rate"),
     }
+    # Stored only when there are some, so overrides without them stay as they were.
+    if time_rates := _time_rates(fuel, raw.get(OV_TIMES)):
+        out[OV_TIMES] = time_rates
+    return out
 
 
 def sorted_overrides(overrides: list[dict[str, Any]]) -> list[dict[str, Any]]:

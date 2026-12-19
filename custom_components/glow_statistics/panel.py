@@ -1,7 +1,7 @@
 """The Glow Statistics page in Home Assistant's sidebar.
 
 The page (``frontend/glow-panel.js``) is a small web component without dependencies. It has an
-Overview (yesterday's cost, a card per meter and the connection to Hildebrand Glow with its
+Overview (the last 30 days' cost, a card per meter and the connection to Hildebrand Glow with its
 activity log) and,
 for administrators, Settings: every setting of the integration (Configure only links here), a
 re-import and the Bright login. It gets its data over four websocket commands:

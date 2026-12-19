@@ -81,13 +81,15 @@ device's page in Home Assistant links to it, and **Configure** on the integratio
 
 **Overview**
 
-* *Yesterday's energy cost*: the electricity and gas cost of the last full UK day, standing charges
-  included. It says *Complete* once Glow has readings from after that day, and *Still arriving*
-  before then. A meter with no readings for over 3 days, or none yet, is left out, and the page
-  says so.
-* A card per meter: kWh used (or exported) yesterday, compared with the average of the 7 days
-  before; yesterday's cost; today so far; the unit rate and standing charge in use now, and whether
-  they come from Glow or your override.
+* *Energy cost, last 30 days*: the electricity and gas cost of the 30 full UK days up to
+  yesterday, standing charges included, then the split: electricity and gas in £ and kWh, and
+  export in kWh (export isn't priced). It says *Complete* once Glow has readings from after
+  yesterday, and *Yesterday still arriving* before then. A meter with readings on only some of the
+  30 days (a short history, or readings that stopped) is flagged.
+* A card per meter. The first row has kWh used (or exported) in the last 30 days, yesterday and
+  today so far, each with its cost. Yesterday is compared with the average of the 7 days before.
+  Below that are the unit rate and standing charge in use now, and whether they come from Glow or
+  your override. A meter with no readings for over 3 days shows a note instead.
 
 **Connection to Hildebrand Glow**
 
@@ -112,8 +114,8 @@ device's page in Home Assistant links to it, and **Configure** on the integratio
   * *Look-back window* (default 10 days). Each refresh fetches and rewrites this many days.
   * *Backfill limit* (default 1830 days). The furthest back the first import looks.
   * *Show this page in the sidebar* (default on).
-* *Tariff overrides*: dated prices for one fuel (see [Tariffs and cost](#tariffs-and-cost)), added
-  and removed here.
+* *Tariff overrides*: dated prices for one fuel, with optional time-of-day rates for electricity
+  (see [Tariffs and cost](#tariffs-and-cost)), added and removed here.
 * *Re-import*: fetch a date range again and rewrite its statistics.
 * *Bright login*: a new email address or password for the same Glow account. Glow checks it before
   it is saved, and the password is never shown. If Glow rejects the saved password, Home Assistant
@@ -144,8 +146,13 @@ which is 00:00 GMT or 23:00 UTC in summer. Prices include VAT.
   tariff.
 * Adding or removing an override recalculates the **whole** cost history. The kWh statistics do
   not change.
-* Overrides have a single unit rate, so they don't suit a split tariff. If Glow prices yours
-  correctly (check the Bright app), leave the days to Glow.
+* **Time-of-day rates** (electricity overrides only): for a split tariff, add time bands, each
+  with its own unit rate, for example 8.5p/kWh from 00:00 to 06:00. The override's unit rate covers
+  the hours no band does. Times are UK clock time on the hour or half hour, a band can run past
+  midnight (23:30 to 05:30), and bands can't overlap; an override has at most 6. Each half hour is
+  priced by the band it starts in, and the *unit rate* sensor shows the rate in force, switching
+  on the half hour. If Glow already prices your split tariff correctly (check the Bright app), you
+  don't need an override at all.
 * Updating to 1.0.0 recalculates the whole cost history once, from Glow's half-hourly cost. This
   fetches Glow's cost back to your first reading, about one request per 10 days per fuel, so a few
   years take a few minutes.
@@ -261,9 +268,10 @@ python3.14 -m venv .venv
 ```
 
 The tests use `pytest-homeassistant-custom-component` with a fake Glowmarkt API. They cover the
-config flow, Configure, backfill, late-data correction, Glow tariff and override costs, Energy
-dashboard validation, and the Glow Statistics page: its figures, activity log, meter permissions,
-settings and Bright login (administrators only), device links and sidebar entry.
+config flow, Configure, backfill, late-data correction, Glow tariff and override costs (time-of-day
+rates included), Energy dashboard validation, and the Glow Statistics page: its figures, activity
+log, meter permissions, settings and Bright login (administrators only), device links and sidebar
+entry.
 
 ## Credits
 
