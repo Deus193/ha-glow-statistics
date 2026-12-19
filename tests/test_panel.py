@@ -422,7 +422,7 @@ async def test_settings_are_read_and_saved(
                     {"fuel": "water", "start": "2026-07-01", "standing_charge": 1, "unit_rate": 1}
                 ]
             },
-            "Choose electricity or gas.",
+            "Choose electricity, gas or export.",
         ),
     ],
 )

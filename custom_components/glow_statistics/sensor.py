@@ -31,11 +31,17 @@ from .live import LiveMeter
 from .statistics import CURRENCY
 
 PARALLEL_UPDATES = 0
+# Export's sensors: kWh exported today, money earned today and the export rate.
+EXPORT_NAMES = {
+    "consumption_today": "export_today",
+    "cost_today": "export_earnings_today",
+    "unit_rate": "export_rate",
+}
 
 
 def _has_time_rates(meter: LiveMeter) -> bool:
     data = meter.tariff.data
-    return bool(data and data[1] and data[1].time_rates)
+    return bool(data and data[1] and data[1].varies)
 
 
 def _today_start() -> datetime:
@@ -121,7 +127,9 @@ async def async_setup_entry(
         entities.extend(
             GlowSensor(live, description)
             for description in SENSORS
-            if stream.cost_id or not description.cost_only
+            if (stream.cost_id or not description.cost_only)
+            # Export has no standing charge.
+            and not (stream.fuel.export and description.key == "standing_charge")
         )
         entry.async_create_background_task(hass, live.usage.async_refresh(), f"{DOMAIN}_{stream.key}_today")
         if stream.cost_id:
@@ -160,8 +168,8 @@ class GlowSensor(CoordinatorEntity, SensorEntity):
             super().__init__(live.usage)
         else:
             super().__init__(live.tariff)
-        if stream.fuel.tariff_fuel is None and description.key == "consumption_today":
-            description = replace(description, translation_key="export_today")
+        if stream.fuel.export and description.key in EXPORT_NAMES:
+            description = replace(description, translation_key=EXPORT_NAMES[description.key])
         self.entity_description = description
         self._stream = stream
         entry = live.history.config_entry
@@ -169,7 +177,7 @@ class GlowSensor(CoordinatorEntity, SensorEntity):
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, f"{entry.unique_id}_{stream.key}")},
             name=f"{NAME} {stream.fuel.name.split()[0].capitalize()}"
-            + (" export" if stream.fuel.tariff_fuel is None else "")
+            + (" export" if stream.fuel.export else "")
             + stream.label,
             manufacturer="Hildebrand",
             model=f"Glow DCC {stream.fuel.classifier}",

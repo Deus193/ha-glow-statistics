@@ -24,7 +24,21 @@ from .const import (
     SCAN_INTERVAL_RANGE,
     TARIFF_FUELS,
 )
-from .tariffs import OV_END, OV_FUEL, OV_RATE, OV_STANDING, OV_START, OV_TIMES, TR_FROM, TR_RATE, TR_TO
+from .octopus import AGILE_OUTGOING, PRODUCT_CODE, REGIONS
+from .tariffs import (
+    OC_PRODUCT,
+    OC_REGION,
+    OV_END,
+    OV_FUEL,
+    OV_OCTOPUS,
+    OV_RATE,
+    OV_STANDING,
+    OV_START,
+    OV_TIMES,
+    TR_FROM,
+    TR_RATE,
+    TR_TO,
+)
 
 MAX_TIME_RATES = 6  # time bands per override
 _CLOCK = re.compile(r"(\d{1,2}):(\d{2})")
@@ -104,8 +118,10 @@ def _time_rates(fuel: str, raw: Any) -> list[dict[str, Any]]:
     """An override's time-of-day rates, cleaned up and sorted by start."""
     if not raw:
         return []
-    if fuel != "electricity":
-        raise SettingsError(OV_TIMES, "time_rates_gas", "Time-of-day rates are for electricity only.")
+    if fuel == "gas":
+        raise SettingsError(
+            OV_TIMES, "time_rates_gas", "Time-of-day rates are for electricity and export only."
+        )
     if not isinstance(raw, list) or not all(isinstance(band, Mapping) for band in raw):
         raise SettingsError(OV_TIMES, "invalid_time_rates", "The time-of-day rates could not be read.")
     if len(raw) > MAX_TIME_RATES:
@@ -139,7 +155,7 @@ def check_override(raw: Mapping[str, Any], others: list[Mapping[str, Any]]) -> d
     """One tariff override, cleaned up; ``others`` are the overrides already kept."""
     fuel = raw.get(OV_FUEL)
     if fuel not in TARIFF_FUELS:
-        raise SettingsError(OV_FUEL, "invalid_fuel", "Choose electricity or gas.")
+        raise SettingsError(OV_FUEL, "invalid_fuel", "Choose electricity, gas or export.")
     start = _date(OV_START, raw.get(OV_START), "first day")
     end = _date(OV_END, raw[OV_END], "last day") if raw.get(OV_END) else None
     if end is not None and end < start:
@@ -150,17 +166,53 @@ def check_override(raw: Mapping[str, Any], others: list[Mapping[str, Any]]) -> d
             "duplicate_start",
             f"There is already a {fuel} override starting on {start.isoformat()}.",
         )
+    octopus = _octopus(fuel, raw.get(OV_OCTOPUS), raw.get(OV_TIMES))
     out = {
         OV_FUEL: fuel,
         OV_START: start.isoformat(),
         OV_END: end.isoformat() if end else None,
-        OV_STANDING: _price(OV_STANDING, raw.get(OV_STANDING), "standing charge"),
-        OV_RATE: _price(OV_RATE, raw.get(OV_RATE), "unit rate"),
+        # Export earns per kWh only: it has no standing charge.
+        OV_STANDING: 0.0
+        if fuel == "export"
+        else _price(OV_STANDING, raw.get(OV_STANDING), "standing charge"),
+        # Agile prices come from Octopus, half hour by half hour.
+        OV_RATE: 0.0
+        if octopus
+        else _price(OV_RATE, raw.get(OV_RATE), "export rate" if fuel == "export" else "unit rate"),
     }
     # Stored only when there are some, so overrides without them stay as they were.
     if time_rates := _time_rates(fuel, raw.get(OV_TIMES)):
         out[OV_TIMES] = time_rates
+    if octopus:
+        out[OV_OCTOPUS] = octopus
     return out
+
+
+def _octopus(fuel: str, raw: Any, time_rates: Any) -> dict[str, str] | None:
+    """An export override's Octopus Agile tariff (product and region), cleaned up."""
+    if not raw:
+        return None
+    if fuel != "export":
+        raise SettingsError(
+            OV_OCTOPUS, "octopus_not_export", "Octopus Agile Outgoing prices are for export only."
+        )
+    if not isinstance(raw, Mapping):
+        raise SettingsError(OV_OCTOPUS, "invalid_octopus", "The Octopus tariff could not be read.")
+    if time_rates:
+        raise SettingsError(
+            OV_TIMES,
+            "octopus_time_rates",
+            "Agile Outgoing has a price for every half hour, so it takes no time bands.",
+        )
+    product = str(raw.get(OC_PRODUCT) or AGILE_OUTGOING).strip().upper()
+    region = str(raw.get(OC_REGION) or "").strip().upper()
+    if not PRODUCT_CODE.fullmatch(product):
+        raise SettingsError(
+            OV_OCTOPUS, "invalid_product", f"That isn't an Octopus product code, like {AGILE_OUTGOING}."
+        )
+    if region not in REGIONS:
+        raise SettingsError(OV_OCTOPUS, "invalid_region", "Choose your Octopus region (London is C).")
+    return {OC_PRODUCT: product, OC_REGION: region}
 
 
 def sorted_overrides(overrides: list[dict[str, Any]]) -> list[dict[str, Any]]:

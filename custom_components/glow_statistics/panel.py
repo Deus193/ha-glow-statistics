@@ -47,6 +47,7 @@ from .const import (
     SCAN_INTERVAL_RANGE,
 )
 from .coordinator import GlowConfigEntry
+from .octopus import AGILE_OUTGOING, REGIONS
 from .overview import async_overview
 from .settings import SettingsError, check_options, current_options
 
@@ -114,6 +115,8 @@ def ws_settings(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
             "options": current_options(entry.options),
             "username": entry.data.get(CONF_USERNAME),
             "loaded": entry.state is ConfigEntryState.LOADED,
+            # For export overrides that follow Octopus Agile Outgoing.
+            "octopus": {"product": AGILE_OUTGOING, "regions": REGIONS},
             "limits": {
                 CONF_SCAN_INTERVAL: SCAN_INTERVAL_RANGE,
                 CONF_LOOKBACK_DAYS: LOOKBACK_DAYS_RANGE,

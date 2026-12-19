@@ -13,6 +13,7 @@ from homeassistant.util import dt as dt_util
 from .api import GlowAuthError, GlowError
 from .const import DOMAIN, TARIFF_TZ
 from .coordinator import GlowCoordinator, Stream
+from .octopus import OctopusError
 from .statistics import glow_or_rate
 from .tariffs import Prices
 
@@ -102,7 +103,16 @@ class LiveMeter:
         day = dt_util.now(TARIFF_TZ).date()
         stored = await self.history.async_stored()
         fallback = self.history._resolver(self.stream, stored).for_day(day)
-        if fallback and fallback.source == "override":
+        if (fallback and fallback.source == "override") or not self.stream.fuel.glow_tariff:
+            # Export has no Glow tariff: only its overrides price it. Octopus Agile prices for
+            # today and tomorrow are read first (they are published a day ahead).
+            if fallback and fallback.half_hourly is not None:
+                start = datetime.combine(day, datetime.min.time(), TARIFF_TZ).astimezone(UTC)
+                try:
+                    await self.history.async_octopus_rates(self.stream, start, start + timedelta(days=2))
+                except OctopusError as err:
+                    raise UpdateFailed(str(err)) from err
+                fallback = self.history._resolver(self.stream, stored).for_day(day)
             return day, fallback
         try:
             tariff = await self.history.client.get_tariff(self.stream.resource.resource_id)

@@ -19,6 +19,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import CONF_OVERRIDES, DOMAIN, TARIFF_TZ
 from .coordinator import GlowConfigEntry, GlowCoordinator, Stream, current_consents
+from .octopus import REGIONS
 from .tariffs import TariffResolver, overrides_for
 
 PERIOD_DAYS = 30  # the Overview's totals: the 30 full UK days up to yesterday
@@ -107,8 +108,10 @@ def _meter(
         coordinator.config_entry.options.get(CONF_OVERRIDES, []), stream.fuel.tariff_fuel or ""
     )
     today = yesterday + timedelta(days=1)
-    prices_today = TariffResolver(overrides, []).for_day(today)
+    resolver = TariffResolver(overrides, [])
+    prices_today = resolver.for_day(today)
     override_today = prices_today is not None
+    octopus = override.octopus if (override := resolver.override_for(today)) else None
     if latest is None:
         state = "waiting"
     elif now - latest > timedelta(days=QUIET_DAYS):
@@ -121,7 +124,7 @@ def _meter(
         "key": stream.key,
         "title": stream.title,
         "subtitle": SUBTITLES.get(stream.fuel.key, ""),
-        "kind": "export" if stream.fuel.tariff_fuel is None else stream.fuel.key,
+        "kind": "export" if stream.fuel.export else stream.fuel.key,
         "entities": entities,
         "latest": _iso(latest),
         "state": state,
@@ -143,7 +146,17 @@ def _meter(
             "days": len(used_days),
         },
         "week_before_kwh": round(sum(before) / len(before), 3) if len(before) == COMPARE_DAYS else None,
-        "price_source": "override" if override_today else ("glow" if stream.cost_id else None),
+        "price_source": "override"
+        if override_today
+        else ("glow" if stream.cost_id and stream.fuel.glow_tariff else None),
+        # Today's override's Octopus Agile tariff, if it follows one.
+        "octopus": {
+            "product": octopus.product,
+            "region": octopus.region,
+            "region_name": REGIONS.get(octopus.region, octopus.region),
+        }
+        if octopus
+        else None,
         # Today's override's time-of-day rates (UK clock time); its unit rate covers the rest.
         "time_rates": [
             {"from": _hhmm(t.start), "to": _hhmm(t.end), "unit_rate": t.unit_rate}

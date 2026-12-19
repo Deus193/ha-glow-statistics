@@ -51,6 +51,12 @@
       "export_today": {
         "name": "Today"
       },
+      "export_earnings_today": {
+        "name": "Earnings today"
+      },
+      "export_rate": {
+        "name": "Rate"
+      },
       "cost_today": {
         "name": "Cost today"
       },

@@ -25,6 +25,7 @@ const METERS = {
   gas: { icon: "mdi:fire", glyph: "▲", color: "var(--energy-gas-color, #8e021b)" },
 };
 const ORDER = { electricity: 0, gas: 1, export: 2 };
+const FUEL_NAMES = { electricity: "Electricity", gas: "Gas", export: "Export" }; // tariff override fuels
 const PERIOD_DAYS = 30; // the Overview's totals cover the 30 full UK days up to yesterday
 const CHIP_MARK = { good: "✓", warning: "!", error: "×", info: "i" };
 const STATE_CHIP = {
@@ -73,6 +74,12 @@ const HALF_HOURS = Array.from({ length: 48 }, (_, k) => `${String(Math.floor(k /
 function timeSelect(cls, value) {
   return el("select", { class: cls, "aria-label": cls === "band-from" ? "Band starts at" : "Band ends at" },
     HALF_HOURS.map((t) => el("option", { value: t, selected: t === value }, t)));
+}
+
+/** "London (C)", from the regions the integration sends with the settings. */
+function regionName(settings, letter) {
+  const name = settings.octopus && settings.octopus.regions ? settings.octopus.regions[letter] : null;
+  return name ? `${name} (${letter})` : `region ${letter}`;
 }
 
 /** "8.50p 00:00–06:00, 15.00p 13:00–16:00". */
@@ -298,8 +305,8 @@ class GlowStatisticsPanel extends HTMLElement {
   }
 
   /**
-   * The energy cost of the last 30 full UK days (to yesterday), then each meter's share. Export isn't
-   * priced by the integration, so it shows only the kWh sold.
+   * The energy cost of the last 30 full UK days (to yesterday), then each meter's share. Export is
+   * money earned once an export override prices it, and only kWh sold until then.
    */
   _hero(meters) {
     const f = this._fmt;
@@ -326,18 +333,25 @@ class GlowStatisticsPanel extends HTMLElement {
       const p = m.last_30_days;
       const style = METERS[m.kind] || METERS.electricity;
       const exported = m.kind === "export";
+      const earned = exported && p.cost !== null;
       return el("div", { class: "part", style: `--accent:${style.color}` },
         el("span", { class: "name" }, m.title),
-        el("span", { class: "amount" }, exported ? this._kwh(p.kwh) : f.gbp(p.cost)),
-        el("span", { class: "small" }, exported ? "sold, not priced" : f.kwh(p.kwh)));
+        el("span", { class: "amount" }, exported && !earned ? this._kwh(p.kwh) : f.gbp(p.cost)),
+        el("span", { class: "small" }, exported ? (earned ? `earned · ${f.kwh(p.kwh)}` : "sold, not priced") : f.kwh(p.kwh)));
     });
+    const total = costs.reduce((a, b) => a + b, 0);
+    const earnings = withData.filter((m) => m.kind === "export" && m.last_30_days.cost !== null)
+      .reduce((sum, m) => sum + m.last_30_days.cost, 0);
     return el("section", { class: "hero" },
       label,
-      el("span", { class: "figure" }, costs.length ? f.gbp(costs.reduce((a, b) => a + b, 0)) : "—"),
+      el("span", { class: "figure" }, costs.length ? f.gbp(total) : "—"),
       el("div", { class: "row" },
         complete ? chip("good", "Complete") : chip("info", "Yesterday still arriving"),
         el("span", { class: "sub" }, notes.join("; "))),
-      el("div", { class: "split" }, parts));
+      el("div", { class: "split" }, parts),
+      costs.length && earnings > 0
+        ? el("span", { class: "sub" }, `${f.gbp(total - earnings)} after ${f.gbp(earnings)} of export earnings`)
+        : null);
   }
 
   /** A kWh figure with a small unit, so three fit side by side in a meter card. */
@@ -388,23 +402,25 @@ class GlowStatisticsPanel extends HTMLElement {
     }
     // First row: the last 30 days, yesterday and today. Export has no cost.
     stats.append(this._stat(exported ? "Exported in the last 30 days" : "Used in the last 30 days", this._kwh(p.kwh),
-      !exported && p.cost !== null ? `${f.gbp(p.cost)} incl. standing charges` : null,
+      p.cost === null ? null : exported ? `${f.gbp(p.cost)} earned` : `${f.gbp(p.cost)} incl. standing charges`,
       p.days && p.days < PERIOD_DAYS ? `Readings on ${p.days} of the ${PERIOD_DAYS} days` : null));
     stats.append(this._stat(exported ? "Exported yesterday" : "Used yesterday", this._kwh(y.kwh),
-      !exported && y.cost !== null ? `${f.gbp(y.cost)} incl. standing charge` : null,
+      y.cost === null ? null : exported ? `${f.gbp(y.cost)} earned` : `${f.gbp(y.cost)} incl. standing charge`,
       trend, y.kwh === null ? null : (y.complete ? "Complete" : "Still arriving")));
 
     const today = num(this._state(meter, "consumption_today"));
     const costToday = num(this._state(meter, "cost_today"));
     stats.append(this._stat(exported ? "Exported today" : "Today so far", this._kwh(today),
-      costToday !== null ? `${f.gbp(costToday)} so far` : null, "Readings arrive hours late"));
+      costToday === null ? null : `${f.gbp(costToday)} ${exported ? "earned " : ""}so far`, "Readings arrive hours late"));
 
     const rate = num(this._state(meter, "unit_rate"));
     const standing = num(this._state(meter, "standing_charge"));
     if (meter.entities && meter.entities.unit_rate) {
-      const source = meter.price_source === "override" ? "your override" : "from Glow";
+      const source = meter.octopus
+        ? `Octopus Agile, ${meter.octopus.region_name}`
+        : meter.price_source === "override" ? "your override" : "from Glow";
       const bands = meter.time_rates && meter.time_rates.length ? timeRatesText(f, meter.time_rates) : null;
-      stats.append(this._stat("Rate now", rate === null ? "—" : `${f.pence(rate * 100)}/kWh`,
+      stats.append(this._stat(exported ? "Export rate now" : "Rate now", rate === null ? "—" : `${f.pence(rate * 100)}/kWh`,
         standing === null ? null : `Standing ${f.pence(standing * 100)}/day`, rate === null ? null : source, bands));
     }
     card.append(stats);
@@ -661,11 +677,13 @@ class GlowStatisticsPanel extends HTMLElement {
       el("thead", {}, el("tr", {},
         ["Fuel", "From", "To", "Standing charge", "Unit rate", ""].map((h) => el("th", { scope: "col" }, h)))),
       el("tbody", {}, overrides.map((o, index) => el("tr", {},
-        el("td", {}, o.fuel === "gas" ? "Gas" : "Electricity"),
+        el("td", {}, FUEL_NAMES[o.fuel] || o.fuel),
         el("td", { "data-label": "From" }, dayText(o.start)),
         el("td", { "data-label": "To" }, o.end ? dayText(o.end) : "onwards"),
-        el("td", { "data-label": "Standing charge" }, `${f.pence(o.standing_charge)}/day`),
-        el("td", { "data-label": "Unit rate" }, o.time_rates && o.time_rates.length
+        el("td", { "data-label": "Standing charge" }, o.fuel === "export" ? "—" : `${f.pence(o.standing_charge)}/day`),
+        el("td", { "data-label": "Unit rate" }, o.octopus
+          ? `Octopus Agile Outgoing, ${regionName(s, o.octopus.region)}`
+          : o.time_rates && o.time_rates.length
           ? [timeRatesText(f, o.time_rates), el("span", { class: "small" }, `${f.pence(o.unit_rate)}/kWh other times`)]
           : `${f.pence(o.unit_rate)}/kWh`),
         el("td", {}, el("button", {
@@ -688,22 +706,48 @@ class GlowStatisticsPanel extends HTMLElement {
     };
     const bandSection = el("div", { class: "band-section" },
       el("h4", {}, "Time-of-day rates (optional)"),
-      el("p", { class: "sub" }, "For tariffs with cheaper hours, such as overnight. Times are UK time, on the hour or half hour; a band can run past midnight. The unit rate above covers the hours no band does."),
+      el("p", { class: "sub" }, "For tariffs whose rate changes during the day, such as cheaper overnight electricity or a better export rate in the evening. Times are UK time, on the hour or half hour; a band can run past midnight. The rate above covers the hours no band does."),
       bandList, el("div", { class: "actions" }, addBand));
+    // Gas has no time bands; export (money earned per kWh sold) has no standing charge.
     const updateBands = () => {
-      const electricity = form.querySelector("#ov_fuel").value === "electricity";
-      bandSection.hidden = !electricity;
-      bandList.querySelectorAll("input, select").forEach((input) => { input.disabled = !electricity; });
+      const fuel = form.querySelector("#ov_fuel").value;
+      const exported = fuel === "export";
+      const agile = exported && form.querySelector("#ov_kind").value === "agile";
+      const banded = fuel !== "gas" && !agile;
+      // Agile: Octopus prices every half hour for the region, so no rate or bands to enter.
+      form.querySelector("#ov_kind").closest(".field").hidden = !exported;
+      agileFields.forEach((field) => { field.hidden = !agile; field.querySelectorAll("select, input").forEach((i) => { i.disabled = !agile; }); });
+      const rateInput = form.querySelector("#ov_rate");
+      rateInput.closest(".field").hidden = agile;
+      rateInput.disabled = agile;
+      bandSection.hidden = !banded;
+      bandList.querySelectorAll("input, select").forEach((input) => { input.disabled = !banded; });
       addBand.disabled = bandList.children.length >= MAX_TIME_RATES;
-      form.querySelector("#ov_rate_label").textContent = electricity && bandList.children.length ? "Unit rate (other times)" : "Unit rate";
+      const standing = form.querySelector("#ov_standing");
+      standing.closest(".field").hidden = exported;
+      standing.disabled = exported;
+      const rate = exported ? "Export rate" : "Unit rate";
+      form.querySelector("#ov_rate_label").textContent = banded && bandList.children.length ? `${rate} (other times)` : rate;
     };
+    const octopus = s.octopus || { product: "", regions: {} };
+    const agileFields = [
+      el("div", { class: "field" }, el("label", { for: "ov_region" }, "Your Octopus region"),
+        el("select", { id: "ov_region", required: true },
+          el("option", { value: "" }, "Choose…"),
+          Object.entries(octopus.regions).map(([letter, name]) => el("option", { value: letter }, `${letter}: ${name}`))),
+        el("span", { class: "small" }, "The letter at the end of your tariff code on your Octopus bill or app, for example C for London.")),
+      el("div", { class: "field" }, el("label", { for: "ov_product" }, "Octopus product"),
+        el("input", { id: "ov_product", type: "text", value: octopus.product, required: true, autocomplete: "off", spellcheck: "false" }),
+        el("span", { class: "small" }, "Leave it as it is unless Octopus moved you to a newer Agile Outgoing product.")),
+    ];
     const form = el("form", {
       class: "add",
       onsubmit: (e) => {
         e.preventDefault();
         const value = (id) => form.querySelector(`#${id}`).value;
         const fuel = value("ov_fuel");
-        const timeRates = fuel === "electricity"
+        const agile = fuel === "export" && value("ov_kind") === "agile";
+        const timeRates = fuel !== "gas" && !agile
           ? [...bandList.children].map((row) => ({
             from: row.querySelector(".band-from").value, to: row.querySelector(".band-to").value,
             unit_rate: row.querySelector(".band-rate").value,
@@ -711,26 +755,31 @@ class GlowStatisticsPanel extends HTMLElement {
           : [];
         saveOverrides([...overrides, {
           fuel, start: value("ov_start"), end: value("ov_end") || null,
-          standing_charge: value("ov_standing"), unit_rate: value("ov_rate"),
+          standing_charge: fuel === "export" ? 0 : value("ov_standing"), unit_rate: agile ? 0 : value("ov_rate"),
           ...(timeRates.length ? { time_rates: timeRates } : {}),
+          ...(agile ? { octopus: { product: value("ov_product").trim(), region: value("ov_region") } } : {}),
         }]);
       },
     },
     el("div", { class: "fields" },
       el("div", { class: "field" }, el("label", { for: "ov_fuel" }, "Fuel"),
-        el("select", { id: "ov_fuel", onchange: () => updateBands() }, el("option", { value: "electricity" }, "Electricity"), el("option", { value: "gas" }, "Gas"))),
+        el("select", { id: "ov_fuel", onchange: () => updateBands() }, Object.entries(FUEL_NAMES).map(([value, name]) => el("option", { value }, name)))),
+      el("div", { class: "field" }, el("label", { for: "ov_kind" }, "Export tariff"),
+        el("select", { id: "ov_kind", onchange: () => updateBands() },
+          el("option", { value: "fixed" }, "A fixed rate"), el("option", { value: "agile" }, "Octopus Agile Outgoing"))),
       el("div", { class: "field" }, el("label", { for: "ov_start" }, "First day"), el("input", { id: "ov_start", type: "date", required: true })),
       el("div", { class: "field" }, el("label", { for: "ov_end" }, "Last day (optional)"), el("input", { id: "ov_end", type: "date" })),
       el("div", { class: "field" }, el("label", { for: "ov_standing" }, "Standing charge"),
         el("div", { class: "with-unit" }, el("input", { id: "ov_standing", type: "number", min: low, max: high, step: "any", required: true }), el("span", { class: "unit" }, "p/day"))),
       el("div", { class: "field" }, el("label", { for: "ov_rate", id: "ov_rate_label" }, "Unit rate"),
         el("div", { class: "with-unit" }, el("input", { id: "ov_rate", type: "number", min: low, max: high, step: "any", required: true }), el("span", { class: "unit" }, "p/kWh")))),
+    el("div", { class: "fields" }, agileFields),
     bandSection,
     el("div", { class: "actions" }, el("button", { type: "submit", class: "primary" }, "Add override")));
     updateBands();
     return el("article", { class: "card" },
       el("h3", {}, "Tariff overrides"),
-      el("p", { class: "sub" }, "Prices including VAT, used instead of Glow's tariff for every UK day from the first day (to the last day, if set). An override without a last day lasts until the next one for the same fuel starts. Changing overrides recalculates the whole cost history."),
+      el("p", { class: "sub" }, "Prices including VAT, used instead of Glow's tariff for every UK day from the first day (to the last day, if set). An override without a last day lasts until the next one for the same fuel starts. Changing overrides recalculates the whole cost history. Glow has no export tariff, so export earnings are worked out only from an export override."),
       table, el("h4", {}, "Add an override"), form, status);
   }
 
@@ -889,7 +938,7 @@ input, select {
 .actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 16px; }
 .status:empty { display: none; }
 .band-section { margin-top: 8px; }
-.band-section[hidden] { display: none; }
+.band-section[hidden], .field[hidden] { display: none; }
 .band { display: grid; grid-template-columns: 1fr 1fr 2fr auto; gap: 8px 12px; align-items: end; margin-top: 8px; }
 .band .link { padding-bottom: 10px; }
 .settings .card p { margin: 8px 0 0; }

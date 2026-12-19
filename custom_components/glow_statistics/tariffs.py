@@ -5,9 +5,12 @@ Glow's tariff endpoint only tells the rate in force when it is asked. On a split
 half-hourly cost where it has one (see ``statistics.hourly_costs``), and the rates recorded
 here are a fallback.
 
-An electricity override can have time-of-day rates: bands of UK clock time, on the half hour,
-each with its own unit rate (for example 8.5p from 00:00 to 06:00). Its unit rate covers the
-hours no band does.
+An electricity or export override can have time-of-day rates: bands of UK clock time, on the
+half hour, each with its own unit rate (for example 8.5p from 00:00 to 06:00). Its unit rate
+covers the hours no band does.
+
+An export override can instead follow Octopus Agile Outgoing: a price for every half hour, read
+from Octopus for the user's region (see ``octopus.py``).
 """
 
 from __future__ import annotations
@@ -16,7 +19,7 @@ import hashlib
 import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from .const import TARIFF_TZ
@@ -34,6 +37,9 @@ OV_TIMES = "time_rates"  # electricity only, optional: a list of time bands
 TR_FROM = "from"
 TR_TO = "to"
 TR_RATE = "unit_rate"  # pence per kWh, incl. VAT
+OV_OCTOPUS = "octopus"  # export only, optional: {"product": ..., "region": "C"}, Octopus Agile prices
+OC_PRODUCT = "product"
+OC_REGION = "region"
 
 # A rate Glow returns to within this long is a split tariff switching rates, not news.
 TARIFF_SEEN_FOR = timedelta(days=7)
@@ -66,6 +72,14 @@ class TimeRate:
 
 
 @dataclass(frozen=True, slots=True)
+class OctopusTariff:
+    """An Octopus product's prices in one region, for example Agile Outgoing in London (C)."""
+
+    product: str
+    region: str
+
+
+@dataclass(frozen=True, slots=True)
 class Prices:
     """Prices of one day, in pence incl. VAT."""
 
@@ -73,9 +87,19 @@ class Prices:
     unit_rate: float  # p/kWh; with time rates, for the hours no band covers
     source: str  # "override" or "api"
     time_rates: tuple[TimeRate, ...] = ()
+    # Octopus Agile: half-hour start (UTC) -> p/kWh. A half hour without a price earns nothing.
+    half_hourly: Mapping[datetime, float] | None = None
+
+    @property
+    def varies(self) -> bool:
+        """Whether the rate changes during the day, so each half hour is priced on its own."""
+        return bool(self.time_rates) or self.half_hourly is not None
 
     def rate_at(self, when: datetime) -> float:
         """The unit rate at a moment (UK clock time decides the band)."""
+        if self.half_hourly is not None:
+            slot = when.astimezone(UTC).replace(minute=when.minute // 30 * 30, second=0, microsecond=0)
+            return self.half_hourly.get(slot, 0.0)
         if not self.time_rates:
             return self.unit_rate
         local = when.astimezone(TARIFF_TZ)
@@ -96,11 +120,13 @@ class TariffOverride:
     standing_charge: float
     unit_rate: float
     time_rates: tuple[TimeRate, ...] = ()
+    octopus: OctopusTariff | None = None
 
     @classmethod
     def from_option(cls, raw: Mapping[str, Any]) -> TariffOverride:
         """Build from the stored option dict."""
         end = raw.get(OV_END)
+        octopus = raw.get(OV_OCTOPUS)
         return cls(
             fuel=raw[OV_FUEL],
             start=date.fromisoformat(raw[OV_START]),
@@ -108,6 +134,7 @@ class TariffOverride:
             standing_charge=float(raw[OV_STANDING]),
             unit_rate=float(raw[OV_RATE]),
             time_rates=tuple(TimeRate.from_option(t) for t in raw.get(OV_TIMES) or ()),
+            octopus=OctopusTariff(octopus[OC_PRODUCT], octopus[OC_REGION]) if octopus else None,
         )
 
 
@@ -133,6 +160,8 @@ def fingerprint(overrides: Iterable[TariffOverride], glow_cost: bool = False) ->
         ]
         if o.time_rates:  # left out without them, so older overrides keep their fingerprint
             item.append([[t.start, t.end, t.unit_rate] for t in o.time_rates])
+        if o.octopus:
+            item.append(["octopus", o.octopus.product, o.octopus.region])
         payload.append(item)
     if glow_cost:
         payload.append("glow-half-hourly-cost")
@@ -153,7 +182,9 @@ class TariffResolver:
         self,
         overrides: list[TariffOverride],
         api_history: Iterable[tuple[str, float, float]],
+        octopus_rates: Mapping[OctopusTariff, Mapping[datetime, float]] | None = None,
     ) -> None:
+        self._octopus_rates = octopus_rates or {}
         self._overrides = sorted(overrides, key=lambda o: o.start)
         self._history = sorted(
             ((date.fromisoformat(d), sc, rate) for d, sc, rate in api_history),
@@ -165,8 +196,8 @@ class TariffResolver:
         """Whether any prices are known at all."""
         return bool(self._overrides or self._history)
 
-    def for_day(self, day: date) -> Prices | None:
-        """Prices for a UK local date."""
+    def override_for(self, day: date) -> TariffOverride | None:
+        """The override that prices a UK local date, if any."""
         current = None
         for override in self._overrides:
             if override.start <= day:
@@ -174,6 +205,16 @@ class TariffResolver:
             else:
                 break
         if current is not None and (current.end is None or day <= current.end):
+            return current
+        return None
+
+    def for_day(self, day: date) -> Prices | None:
+        """Prices for a UK local date."""
+        current = self.override_for(day)
+        if current is not None:
+            if current.octopus is not None:
+                rates = self._octopus_rates.get(current.octopus, {})
+                return Prices(current.standing_charge, current.unit_rate, "override", half_hourly=rates)
             return Prices(current.standing_charge, current.unit_rate, "override", current.time_rates)
         if not self._history:
             return None

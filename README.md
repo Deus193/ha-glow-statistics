@@ -17,6 +17,7 @@ What it creates:
 | `glow_statistics:gas_consumption` | kWh | Gas consumption |
 | `glow_statistics:gas_cost` | GBP | Gas → "Use an entity tracking the total costs" |
 | `glow_statistics:electricity_export` | kWh | Return to grid (only if your meter reports export) |
+| `glow_statistics:electricity_export_compensation` | GBP | Return to grid → "Use an entity tracking the total received money" (only with an [export override](#tariffs-and-cost)) |
 
 These are *external statistics*: they have no entity or state class, so Home Assistant stores them
 exactly as written. They need no `customize:`, template sensors or other YAML. The integration
@@ -29,6 +30,10 @@ also adds a few sensors for cards and automations:
 | `sensor.glow_statistics_<fuel>_unit_rate` | unit rate in use today (GBP/kWh) | `measurement` |
 | `sensor.glow_statistics_<fuel>_standing_charge` | standing charge in use today (GBP/day) | `measurement` |
 | `sensor.glow_statistics_<fuel>_latest_reading` | end of the newest half-hour Glow has | timestamp (diagnostic) |
+
+The export meter has `sensor.glow_statistics_electricity_export_today` (kWh exported today) and,
+with an export override, `..._export_earnings_today` (money earned today) and `..._export_rate`
+(the export rate in force). Export has no standing charge.
 
 Today's totals and current prices poll independently at the configured interval, even during a
 long history import. Latest reading still follows the history import. Today's totals use completed
@@ -83,11 +88,12 @@ device's page in Home Assistant links to it, and **Configure** on the integratio
 
 * *Energy cost, last 30 days*: the electricity and gas cost of the 30 full UK days up to
   yesterday, standing charges included, then the split: electricity and gas in £ and kWh, and
-  export in kWh (export isn't priced). It says *Complete* once Glow has readings from after
+  export (money earned, with an export override; kWh only without one). With export earnings, the
+  cost after them is shown too. It says *Complete* once Glow has readings from after
   yesterday, and *Yesterday still arriving* before then. A meter with readings on only some of the
   30 days (a short history, or readings that stopped) is flagged.
 * A card per meter. The first row has kWh used (or exported) in the last 30 days, yesterday and
-  today so far, each with its cost. Yesterday is compared with the average of the 7 days before.
+  today so far, each with its cost (or, for export, the money earned). Yesterday is compared with the average of the 7 days before.
   Below that are the unit rate and standing charge in use now, and whether they come from Glow or
   your override. A meter with no readings for over 3 days shows a note instead.
 
@@ -146,13 +152,26 @@ which is 00:00 GMT or 23:00 UTC in summer. Prices include VAT.
   tariff.
 * Adding or removing an override recalculates the **whole** cost history. The kWh statistics do
   not change.
-* **Time-of-day rates** (electricity overrides only): for a split tariff, add time bands, each
-  with its own unit rate, for example 8.5p/kWh from 00:00 to 06:00. The override's unit rate covers
-  the hours no band does. Times are UK clock time on the hour or half hour, a band can run past
-  midnight (23:30 to 05:30), and bands can't overlap; an override has at most 6. Each half hour is
-  priced by the band it starts in, and the *unit rate* sensor shows the rate in force, switching
-  on the half hour. If Glow already prices your split tariff correctly (check the Bright app), you
-  don't need an override at all.
+* **Export overrides** price what you sell to the grid, for example 15p/kWh on a Smart Export
+  Guarantee tariff. Glow has no export tariff, so this is the only way export is priced. An export
+  override has a first day, an optional last day and an export rate, and no standing charge. Once
+  one exists, the integration writes `glow_statistics:electricity_export_compensation`: the money
+  earned, nothing on days no export override covers.
+* **Octopus Agile Outgoing**: instead of a fixed rate, an export override can follow Octopus's
+  Agile Outgoing prices, which change every half hour and differ by region. Choose your region:
+  the letter at the end of your tariff code (`E-1R-AGILE-OUTGOING-19-05-13-C` is London, C). Each
+  half hour earns its own Agile price, today's earnings and the rate sensor follow them, and the
+  product code (`AGILE-OUTGOING-19-05-13`) can be changed if Octopus moves you to a newer one. If
+  Octopus can't be reached, earnings wait and catch up at the next check that reaches it. Removing every export override stops
+  updating it but leaves what was written; delete it in **Developer tools → Statistics** if you
+  no longer want it.
+* **Time-of-day rates** (electricity and export overrides): for a split tariff, add time bands,
+  each with its own unit rate, for example 8.5p/kWh from 00:00 to 06:00, or a better export rate
+  from 16:00 to 19:00. The override's unit rate covers the hours no band does. Times are UK clock
+  time on the hour or half hour, a band can run past midnight (23:30 to 05:30), and bands can't
+  overlap; an override has at most 6. Each half hour is priced by the band it starts in, and the
+  rate sensor shows the rate in force, switching on the half hour. If Glow already prices your
+  split tariff correctly (check the Bright app), you don't need an electricity override at all.
 * Updating to 1.0.0 recalculates the whole cost history once, from Glow's half-hourly cost. This
   fetches Glow's cost back to your first reading, about one request per 10 days per fuel, so a few
   years take a few minutes.
@@ -179,7 +198,10 @@ Use any first day that is earlier than your oldest data. 2020-01-01 is fine.
    * *Consumed energy*: **Glow electricity consumption** (`glow_statistics:electricity_consumption`).
    * *Cost*: choose **Use an entity tracking the total costs**, then **Glow electricity cost**
      (`glow_statistics:electricity_cost`).
-   * If your meter reports export, set *Returned energy* to **Glow electricity export**.
+   * If your meter reports export, set *Returned energy* to **Glow electricity export**. With an
+     export override, set its *Compensation* to **Use an entity tracking the total received
+     money** → **Glow electricity export earnings**
+     (`glow_statistics:electricity_export_compensation`).
 2. **Gas consumption → Add gas source**:
    * *Gas usage*: **Glow gas consumption** (`glow_statistics:gas_consumption`).
    * *Cost*: **Use an entity tracking the total costs** → **Glow gas cost**
@@ -245,8 +267,14 @@ lasts 7 days and is reused. Requests are spaced out during a backfill. A normal 
 seven requests per metered fuel at the default hourly interval (history, Glow's half-hourly cost,
 catchup, current-day readings and cost, and separate tariff lookups for history and live prices). A
 live tariff override skips one lookup. The cost comes from the meter's `<fuel>.consumption.cost`
-resource; days covered by an override don't fetch it. Once a day it also asks `user/verification/status` until when Glow may read each meter.
-Only the type (MPAN or MPRN), whether it is verified and the end date are kept, not the number.
+resource; days covered by an override don't fetch it. Once a day it also asks
+`user/verification/status` until when Glow may read each meter. Only the type (MPAN or MPRN),
+whether it is verified and the end date are kept, not the number.
+
+With an Octopus Agile Outgoing export override, the integration also reads Octopus's public
+half-hourly prices for your region from `https://api.octopus.energy/v1/products/` (no login, and
+nothing about you is sent). Past prices are kept in memory and not read again; working out the
+whole history once takes about one request per month of history.
 
 ## Troubleshooting
 
@@ -267,11 +295,11 @@ python3.14 -m venv .venv
 .venv/bin/python -m pytest
 ```
 
-The tests use `pytest-homeassistant-custom-component` with a fake Glowmarkt API. They cover the
-config flow, Configure, backfill, late-data correction, Glow tariff and override costs (time-of-day
-rates included), Energy dashboard validation, and the Glow Statistics page: its figures, activity
-log, meter permissions, settings and Bright login (administrators only), device links and sidebar
-entry.
+The tests use `pytest-homeassistant-custom-component` with fake Glowmarkt and Octopus APIs. They
+cover the config flow, Configure, backfill, late-data correction, Glow tariff and override costs
+(time-of-day rates included), export earnings (fixed and Octopus Agile Outgoing), Energy dashboard
+validation, and the Glow Statistics page: its figures, activity log, meter permissions, settings
+and Bright login (administrators only), device links and sidebar entry.
 
 ## Credits
 

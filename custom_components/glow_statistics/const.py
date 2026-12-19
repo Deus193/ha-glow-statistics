@@ -53,7 +53,9 @@ class Fuel:
     classifier: str  # Glowmarkt resource classifier
     stat_key: str  # object ID of the energy statistic (glow_statistics:<stat_key>)
     name: str  # human readable, used in statistic names
-    tariff_fuel: str | None  # which tariff prices it; None means no cost statistic
+    tariff_fuel: str | None  # which overrides (and Glow tariff) price it; None means never priced
+    glow_tariff: bool = True  # Glow's tariff and half-hourly cost price it; else only overrides
+    export: bool = False  # sold to the grid: its price is money earned, not a cost
 
 
 FUELS: Final[tuple[Fuel, ...]] = (
@@ -65,12 +67,15 @@ FUELS: Final[tuple[Fuel, ...]] = (
         "electricity",
     ),
     Fuel("gas", "gas.consumption", "gas_consumption", "gas consumption", "gas"),
+    # Glow has no export tariff: export is priced only by the user's export overrides.
     Fuel(
         "electricity_export",
         "electricity.export",
         "electricity_export",
         "electricity export",
-        None,
+        "export",
+        glow_tariff=False,
+        export=True,
     ),
 )
-TARIFF_FUELS: Final = ("electricity", "gas")
+TARIFF_FUELS: Final = ("electricity", "gas", "export")

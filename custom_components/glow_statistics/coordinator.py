@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Collection
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -12,6 +13,7 @@ from homeassistant.components.recorder.statistics import async_add_external_stat
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ServiceValidationError
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -34,6 +36,7 @@ from .const import (
     TARIFF_TZ,
     Fuel,
 )
+from .octopus import OctopusClient, OctopusError
 from .statistics import (
     EPOCH,
     HOUR,
@@ -47,6 +50,7 @@ from .statistics import (
     hourly_from_slots,
 )
 from .tariffs import (
+    OV_FUEL,
     Prices,
     TariffResolver,
     fingerprint,
@@ -102,6 +106,7 @@ class Stream:
     resource: GlowResource
     suffix: str  # "" for the first meter of a fuel, "_2", "_3", ... for further ones
     cost_resource: GlowResource | None = None  # Glow's half-hourly cost of this meter, in pence
+    priced: bool = True  # export: only while an export override exists
 
     @property
     def key(self) -> str:
@@ -115,10 +120,19 @@ class Stream:
 
     @property
     def cost_id(self) -> str | None:
-        """Statistic ID of the GBP statistic (None if this stream has no cost)."""
-        if self.fuel.tariff_fuel is None:
+        """Statistic ID of the GBP statistic: the cost, or for export the money earned
+        ("compensation" in the Energy dashboard). None if this stream isn't priced."""
+        if self.fuel.tariff_fuel is None or not self.priced:
             return None
-        return f"{DOMAIN}:{self.fuel.key}_cost{self.suffix}"
+        kind = "compensation" if self.fuel.export else "cost"
+        return f"{DOMAIN}:{self.fuel.key}_{kind}{self.suffix}"
+
+    @property
+    def cost_name(self) -> str:
+        """Name of the GBP statistic."""
+        if self.fuel.export:
+            return f"Glow {self.fuel.name} earnings{self.label}"
+        return f"Glow {self.fuel.tariff_fuel} cost{self.label}"
 
     @property
     def label(self) -> str:
@@ -179,19 +193,22 @@ class GlowData:
     failed: dict[str, str] = field(default_factory=dict)  # stream key -> error
 
 
-def build_streams(resources: list[GlowResource]) -> list[Stream]:
+def build_streams(resources: list[GlowResource], override_fuels: Collection[str] = ()) -> list[Stream]:
     """Map Glow resources to the streams this integration imports.
 
-    A priced meter is paired with the cost resource of the same classifier (plus ``.cost``)
-    in the same virtual entity, in the order Glow lists them. Only a cost in pence is used.
+    A meter priced by Glow is paired with the cost resource of the same classifier (plus
+    ``.cost``) in the same virtual entity, in the order Glow lists them. Only a cost in pence is
+    used. Export is priced only when ``override_fuels`` (the fuels with overrides) has it.
     """
     streams: list[Stream] = []
     for fuel in FUELS:
         matching = [r for r in resources if r.classifier == fuel.classifier]
+        priced = fuel.glow_tariff or fuel.tariff_fuel in override_fuels
         costs = [
             r
             for r in resources
             if fuel.tariff_fuel
+            and fuel.glow_tariff
             and r.classifier == f"{fuel.classifier}.cost"
             and (r.base_unit or "pence").lower() == "pence"
         ]
@@ -200,8 +217,12 @@ def build_streams(resources: list[GlowResource]) -> list[Stream]:
             ve_costs = [r for r in costs if r.ve_id == resource.ve_id]
             position = same_ve.index(resource)
             cost = ve_costs[position] if position < len(ve_costs) else None
-            streams.append(Stream(fuel, resource, "" if index == 0 else f"_{index + 1}", cost))
+            streams.append(Stream(fuel, resource, "" if index == 0 else f"_{index + 1}", cost, priced))
     return streams
+
+
+def _uk_midnight(day: date) -> datetime:
+    return datetime.combine(day, datetime.min.time(), TARIFF_TZ).astimezone(UTC)
 
 
 def _priced_by_glow(resolver: TariffResolver, start: datetime, end: datetime) -> bool:
@@ -238,7 +259,12 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         )
         self.client = client
         self.resources = resources
-        self.streams = build_streams(resources)
+        # Octopus Agile prices, for export overrides that follow them.
+        self.octopus = OctopusClient(async_get_clientsession(hass))
+        # The integration reloads when the overrides change, so this stays right.
+        self.streams = build_streams(
+            resources, {o.get(OV_FUEL) for o in entry.options.get(CONF_OVERRIDES, [])}
+        )
         self._store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, f"{DOMAIN}.{entry.entry_id}")
         self._stored: dict[str, Any] | None = None
         self._sync_lock = asyncio.Lock()
@@ -294,7 +320,27 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             self.config_entry.options.get(CONF_OVERRIDES, []), stream.fuel.tariff_fuel or ""
         )
         history = stored["tariff_history"].get(stream.cost_id, [])
-        return TariffResolver(overrides, [tuple(h) for h in history])
+        octopus = {
+            o.octopus: self.octopus.cached(o.octopus.product, o.octopus.region)
+            for o in overrides
+            if o.octopus
+        }
+        return TariffResolver(overrides, [tuple(h) for h in history], octopus)
+
+    async def async_octopus_rates(self, stream: Stream, start: datetime, end: datetime) -> None:
+        """Read the Octopus prices the stream's overrides need for [start, end) into the cache.
+
+        Raises ``OctopusError`` if Octopus can't be reached.
+        """
+        for override in overrides_for(
+            self.config_entry.options.get(CONF_OVERRIDES, []), stream.fuel.tariff_fuel or ""
+        ):
+            if override.octopus is None:
+                continue
+            first = max(start, _uk_midnight(override.start))
+            last = min(end, _uk_midnight(override.end + timedelta(days=1))) if override.end else end
+            if first < last:
+                await self.octopus.async_rates(override.octopus.product, override.octopus.region, first, last)
 
     def _fingerprint(self, stream: Stream) -> str:
         return fingerprint(
@@ -514,7 +560,7 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
         force_end: datetime | None,
     ) -> StreamData:
         api_tariff = None
-        if stream.cost_id:
+        if stream.cost_id and stream.fuel.glow_tariff:
             tariff = await self.client.get_tariff(stream.resource.resource_id)
             if tariff is not None:
                 api_tariff = (tariff.standing_charge, tariff.unit_rate)
@@ -720,6 +766,16 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
                     now,
                     long_range=rebuild_cost or result.backfilled or force_start is not None,
                 )
+            try:
+                await self.async_octopus_rates(stream, write_start, end + HOUR)
+            except OctopusError as err:
+                # Earnings wait for the prices rather than being written as nothing.
+                self.activity.add(
+                    WARNING,
+                    f"Couldn't get Octopus prices for {stream.title.lower()}: {err}. "
+                    "Its earnings catch up at the next check.",
+                )
+                return result
             costs = hourly_costs(changes, write_start, end, resolver, glow_pence, slots)
             if rebuild_cost:
                 cost_base = 0.0
@@ -731,7 +787,7 @@ class GlowCoordinator(DataUpdateCoordinator[GlowData]):
             cost_rows = build_rows(costs, write_start, end, cost_base, 6)
             async_add_external_statistics(
                 hass,
-                cost_metadata(stream.cost_id, f"Glow {stream.fuel.tariff_fuel} cost{stream.label}"),
+                cost_metadata(stream.cost_id, stream.cost_name),
                 cost_rows,
             )
             result.today_cost = round(sum(v for h, v in costs.items() if h >= today_start), 6)

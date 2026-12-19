@@ -132,7 +132,7 @@ def test_check_override() -> None:
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        ({"fuel": "gas"}, "Time-of-day rates are for electricity only."),
+        ({"fuel": "gas"}, "Time-of-day rates are for electricity and export only."),
         (
             {"time_rates": [{"from": "00:15", "to": "06:00", "unit_rate": 8.5}]},
             "The start of time band 1 must be a time on the hour or half hour, like 00:30.",
