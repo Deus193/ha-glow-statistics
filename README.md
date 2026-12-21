@@ -43,9 +43,9 @@ arrives and may be partial. A measured zero counts, including the daily standing
 Daily cost uses the full reading precision even when the consumption sensor rounds to 0.001 kWh.
 Today's cost uses Glow's half-hourly cost where Glow has one, so a split tariff isn't priced at
 whichever rate is in force when it is asked.
-If Glow omits the tariff, live sensors keep the last rate and standing charge received that UK
-day until a new tariff arrives or the integration reloads. Without a live rate they use the
-stored tariff history when available. Dated overrides still take priority.
+If Glow omits the tariff or supplies no valid finite prices, live sensors keep the last rate and
+standing charge received that UK day until a new tariff arrives or the integration reloads.
+Without a live rate they use the stored tariff history when available. Dated overrides still take priority.
 Earlier slots omitted from a later response are kept for that UK day until reload or restart.
 
 For the Energy dashboard, use the `glow_statistics:` statistics, not the "today" sensors. The

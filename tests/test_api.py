@@ -121,6 +121,68 @@ def test_parse_tariff_structure_format() -> None:
     assert parse_tariff({"data": [{"currentRates": {}}]}) is None
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"data": {"unexpected": "shape"}},
+        {"data": [None]},
+        {"data": [{"currentRates": "invalid"}]},
+        {"data": [{"structure": "invalid"}]},
+        {"data": [{"structure": [None]}]},
+        {"data": [{"structure": [{"planDetail": [None]}]}]},
+        {"data": [{"currentRates": {"rate": "NaN", "standingCharge": 50}}]},
+        {"data": [{"currentRates": {"rate": 25, "standingCharge": "Infinity"}}]},
+        {"data": [{"currentRates": {"rate": "-Infinity", "standingCharge": 50}}]},
+        {"data": [{"currentRates": {"rate": True, "standingCharge": 50}}]},
+        {"data": [{"currentRates": {"rate": 25, "standingCharge": False}}]},
+        {"data": [{"currentRates": {"rate": 10**1000, "standingCharge": 50}}]},
+    ],
+)
+def test_parse_invalid_tariff(payload) -> None:
+    """An invalid tariff is unavailable, not a price to use in cost statistics."""
+    assert parse_tariff(payload) is None
+
+
+def test_parse_tariff_uses_latest_valid_record() -> None:
+    payload = {
+        "data": [
+            {"currentRates": {"rate": 25, "standingCharge": 50}},
+            {"currentRates": {"rate": 0, "standingCharge": "0"}},
+            {"currentRates": {"rate": "NaN", "standingCharge": 50}},
+            None,
+        ]
+    }
+    tariff = parse_tariff(payload)
+    assert (tariff.unit_rate, tariff.standing_charge) == (0, 0)
+
+
+def test_parse_tariff_preserves_signed_rates_and_legacy_format() -> None:
+    payload = {
+        "data": [
+            {
+                "structure": [
+                    None,
+                    {"planDetail": [None, {"rate": "-2.5"}, {"standing": "50"}]},
+                ]
+            }
+        ]
+    }
+    tariff = parse_tariff(payload)
+    assert (tariff.unit_rate, tariff.standing_charge) == (-2.5, 50)
+
+
+async def test_invalid_api_tariff_is_unavailable(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    aioclient_mock.post(f"{API_BASE}auth", json=AUTH_OK)
+    aioclient_mock.get(
+        f"{API_BASE}resource/r1/tariff",
+        json={"data": [{"currentRates": {"rate": "NaN", "standingCharge": 50}}]},
+    )
+    client = GlowClient(async_get_clientsession(hass), "u", "p")
+    assert await client.get_tariff("r1") is None
+
+
 async def test_retries_timeouts_and_server_errors(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:

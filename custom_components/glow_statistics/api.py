@@ -24,6 +24,7 @@ import logging
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from math import isfinite
 from typing import Any
 
 import aiohttp
@@ -112,24 +113,37 @@ def _api_time(when: datetime) -> str:
 def parse_tariff(payload: Any) -> GlowTariff | None:
     """Extract the current unit rate and standing charge from a tariff response."""
     data = payload.get("data") if isinstance(payload, dict) else None
-    if not data:
+    if not isinstance(data, list):
         return None
     for item in reversed(data):
-        rates = item.get("currentRates") or {}
+        if not isinstance(item, dict):
+            continue
+        rates = item.get("currentRates")
+        if not isinstance(rates, dict):
+            rates = {}
         rate, standing = rates.get("rate"), rates.get("standingCharge")
         if rate is None or standing is None:
             # Older responses describe the tariff under structure[].planDetail[].
-            for struct in item.get("structure") or []:
-                details = struct.get("planDetail") or []
+            structures = item.get("structure")
+            for struct in structures if isinstance(structures, list) else []:
+                if not isinstance(struct, dict):
+                    continue
+                details = struct.get("planDetail")
                 if isinstance(details, dict):
                     details = [details]
-                for detail in details:
+                for detail in details if isinstance(details, list) else []:
+                    if not isinstance(detail, dict):
+                        continue
                     rate = detail.get("rate", rate)
                     standing = detail.get("standing", standing)
-        try:
-            return GlowTariff(unit_rate=float(rate), standing_charge=float(standing))
-        except (TypeError, ValueError):
+        if isinstance(rate, bool) or isinstance(standing, bool):
             continue
+        try:
+            unit_rate, standing_charge = float(rate), float(standing)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if isfinite(unit_rate) and isfinite(standing_charge):
+            return GlowTariff(unit_rate=unit_rate, standing_charge=standing_charge)
     return None
 
 
