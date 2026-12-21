@@ -162,8 +162,9 @@ which is 00:00 GMT or 23:00 UTC in summer. Prices include VAT.
   the letter at the end of your tariff code (`E-1R-AGILE-OUTGOING-19-05-13-C` is London, C). Each
   half hour earns its own Agile price, today's earnings and the rate sensor follow them, and the
   product code (`AGILE-OUTGOING-19-05-13`) can be changed if Octopus moves you to a newer one. If
-  Octopus can't be reached, earnings wait and catch up at the next check that reaches it. Removing every export override stops
-  updating it but leaves what was written; delete it in **Developer tools → Statistics** if you
+  Octopus can't be reached or its price pages cannot be read in full, earnings wait and catch up
+  at the next successful check. Removing every export override stops updating it but leaves what
+  was written; delete it in **Developer tools → Statistics** if you
   no longer want it.
 * **Time-of-day rates** (electricity and export overrides): for a split tariff, add time bands,
   each with its own unit rate, for example 8.5p/kWh from 00:00 to 06:00, or a better export rate

@@ -71,6 +71,37 @@ async def test_reads_pages_and_keeps_what_it_read(hass: HomeAssistant, aioclient
     assert aioclient_mock.call_count == 2
 
 
+async def test_incomplete_pagination_does_not_cache_prices(hass: HomeAssistant, aioclient_mock) -> None:
+    """Reaching the page limit must not mark the rest of the history as absent."""
+    start, end = utc(2026, 7, 1), utc(2026, 7, 2)
+    page1, page2 = results(start, end)[:30], results(start, end)[30:]
+    aioclient_mock.get(
+        re.compile(re.escape(URL) + r"\?period_from.*"),
+        json={"count": 48, "next": f"{URL}?page=2&page_size=1500", "results": page1},
+    )
+    aioclient_mock.get(
+        re.compile(re.escape(URL) + r"\?page=2.*"), json={"count": 48, "next": None, "results": page2}
+    )
+    client = OctopusClient(async_get_clientsession(hass), page_pause=0)
+    with (
+        patch("custom_components.glow_statistics.octopus.MAX_PAGES", 1),
+        pytest.raises(OctopusError, match="pagination limit"),
+    ):
+        await client.async_rates(AGILE_OUTGOING, "C", start, end)
+    assert client.cached(AGILE_OUTGOING, "C") == {}
+    assert aioclient_mock.call_count == 1
+
+    # A retry reads both pages, including the older slots that must not be marked absent.
+    # Finishing on precisely the last allowed page is still a successful read.
+    with patch("custom_components.glow_statistics.octopus.MAX_PAGES", 2):
+        rates = await client.async_rates(AGILE_OUTGOING, "C", start, end)
+    assert rates == {
+        utc(2026, 7, 1) + timedelta(minutes=30 * i): price(utc(2026, 7, 1) + timedelta(minutes=30 * i))
+        for i in range(48)
+    }
+    assert aioclient_mock.call_count == 3
+
+
 async def test_errors(hass: HomeAssistant, aioclient_mock) -> None:
     client = OctopusClient(async_get_clientsession(hass), page_pause=0)
     aioclient_mock.get(re.compile(re.escape(tariff_url(AGILE_OUTGOING, "B")) + ".*"), status=404)

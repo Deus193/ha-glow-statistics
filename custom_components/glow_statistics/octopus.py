@@ -133,4 +133,7 @@ class OctopusClient:
             params = None
             if url and urlsplit(url).netloc != urlsplit(API).netloc:
                 raise OctopusError("Octopus's next page is on another host")
+        if url is not None:
+            # Do not cache a partial response or mark unread past prices as absent.
+            raise OctopusError("Octopus pagination limit reached before all prices were read")
         return out
