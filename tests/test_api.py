@@ -69,6 +69,49 @@ async def test_login_resources_readings(hass: HomeAssistant, aioclient_mock: Aio
     assert call[3]["applicationId"] == "b0f1b774-a586-4f72-9edd-27ead8aa7a8d"
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"data": [[1767225600, 0.25], [1767227400, "NaN"]]},
+        {"data": [[1767225600, 0.25], [1767227400, "Infinity"]]},
+        {"data": [[1767225600, 0.25], [1767227400, "-Infinity"]]},
+        {"data": [[1767225600, 0.25], [1767227400, "invalid"]]},
+        {"data": [[1767225600, 0.25], [1767227400, True]]},
+        {"data": [[1767225600, 0.25], ["invalid", 0.25]]},
+        {"data": [[1767225600, 0.25], [10**15, 0.25]]},
+        {"data": [[1767225600, 0.25], [1767227400]]},
+        {"data": [[1767225600, 0.25], {"0": 1767227400, "1": 0.5}]},
+        {"data": {"unexpected": 0.25}},
+        {"unexpected": []},
+        [],
+    ],
+)
+async def test_invalid_readings_fail_the_window(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, payload
+) -> None:
+    """Invalid data must not be published as a successful or partial reading window."""
+    aioclient_mock.post(f"{API_BASE}auth", json=AUTH_OK)
+    aioclient_mock.get(re.compile(r".*/readings.*"), json=payload)
+    client = GlowClient(async_get_clientsession(hass), "u", "p")
+    with pytest.raises(GlowConnectionError, match="Invalid readings response"):
+        await client.get_readings("r1", utc(2026, 1, 1), utc(2026, 1, 1, 2))
+
+
+async def test_readings_preserve_zero_null_and_numeric_costs(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    aioclient_mock.post(f"{API_BASE}auth", json=AUTH_OK)
+    aioclient_mock.get(
+        re.compile(r".*/readings.*"),
+        json={"data": [[1767225600, 0], [1767227400, None], [1767229200, "-1.5"]]},
+    )
+    client = GlowClient(async_get_clientsession(hass), "u", "p")
+    assert await client.get_readings("r1", utc(2026, 1, 1), utc(2026, 1, 1, 2)) == {
+        utc(2026, 1, 1): 0.0,
+        utc(2026, 1, 1, 1): -1.5,
+    }
+
+
 async def test_readings_split_into_ten_day_queries(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
 ) -> None:

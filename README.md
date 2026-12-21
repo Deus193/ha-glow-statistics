@@ -7,6 +7,9 @@ ready to select in the Energy dashboard.
 UK smart-meter data often reaches Glow hours or days late. Integrations that only read "usage today"
 never count readings that arrive after midnight. This one writes every reading into the hour it belongs
 to, and each refresh rewrites the last 10 days, so late readings are added when they arrive.
+Malformed or non-finite readings fail the request for that meter instead of being written as
+measurements; a later refresh or re-import retry can retry the failed work. Explicit zero readings
+and null (missing) slots are still handled as before.
 
 What it creates:
 

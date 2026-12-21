@@ -24,6 +24,7 @@ import logging
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from math import isfinite
 from typing import Any
 
 import aiohttp
@@ -317,15 +318,32 @@ class GlowClient:
                 "nulls": 1,
             },
         )
+        if not isinstance(body, dict) or "data" not in body:
+            raise GlowConnectionError("Invalid readings response")
+        data = body["data"]
+        if data is None:
+            return {}
+        if not isinstance(data, list):
+            raise GlowConnectionError("Invalid readings response")
+
         out: dict[datetime, float] = {}
-        for item in (body or {}).get("data") or []:
-            try:
-                ts, value = item[0], item[1]
-            except (TypeError, IndexError):
-                continue
+        for item in data:
+            # A malformed row is not evidence of a missing or zero reading. Fail the
+            # window so the history coordinator can retry it without publishing bad sums.
+            if not isinstance(item, list) or len(item) < 2:
+                raise GlowConnectionError("Invalid readings response")
+            ts, value = item[0], item[1]
             if value is None:
                 continue
-            slot = datetime.fromtimestamp(int(ts), UTC)
+            try:
+                if isinstance(ts, bool) or isinstance(value, bool):
+                    raise ValueError
+                slot = datetime.fromtimestamp(int(ts), UTC)
+                reading = float(value)
+            except (TypeError, ValueError, OverflowError, OSError):
+                raise GlowConnectionError("Invalid readings response") from None
+            if not isfinite(reading):
+                raise GlowConnectionError("Invalid readings response")
             if start <= slot <= end:
-                out[slot] = float(value)
+                out[slot] = reading
         return out
